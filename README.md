@@ -49,7 +49,7 @@ Create two Railway services from this repository and select the Dockerfile build
 
 1. **Backend service:** set the root directory to `/backend`; Railway will use `backend/Dockerfile`.
 2. **Frontend service:** set the root directory to `/frontend`; Railway will use `frontend/Dockerfile`.
-3. Generate a public domain for each service. Set the frontend's `VITE_API_BASE_URL` to the backend's HTTPS origin (origin only, without `/api`).
+3. Generate a public domain for each service. Set the frontend's `VITE_API_BASE_URL` to the backend's HTTPS origin (origin only, without `/api`). The frontend calls the backend directly; Nginx serves the SPA and does not proxy API traffic.
 4. Add a Railway volume to the backend mounted at `/app/data`. Set `DATABASE_PATH=/app/data/pulselink.db`.
 5. Set backend `ALLOWED_ORIGINS` to the frontend's exact HTTPS origin. Do not use `*`.
 
@@ -65,7 +65,7 @@ Configure these service variables in Railway (replace the example origins with t
 | Backend | `GEMINI_MODEL` | `gemini-2.5-flash` (optional) |
 | Frontend | `VITE_API_BASE_URL` | `https://<your-backend-domain>` |
 
-`PORT` is supplied by Railway and should not be manually set. The frontend URL is a Vite build-time variable, so set it on the frontend service before its deployment/build. Add the Railway volume before relying on SQLite persistence. Configure domains and variables before the first deployment; this repository does not hardcode Railway-generated hostnames.
+`PORT` is supplied by Railway and should not be manually set. The frontend URL is a Vite build-time variable, so set it on the frontend service before its deployment/build. Do not set `BACKEND_URL`; API and WebSocket requests both use `VITE_API_BASE_URL`, without an `/api` suffix. Add the Railway volume before relying on SQLite persistence. Configure domains and variables before the first deployment; this repository does not hardcode Railway-generated hostnames.
 
 ## Local development
 
