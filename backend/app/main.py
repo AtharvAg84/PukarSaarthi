@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import json
 import os
 import re
@@ -838,7 +839,7 @@ def gemini_extract(transcript: str, existing: dict) -> tuple[GeminiMedicalExtrac
         method="POST",
     )
     try:
-        with urlopen(request, timeout=12) as response:
+        with urlopen(request, timeout=float(os.getenv("GEMINI_TIMEOUT_SECONDS", "25"))) as response:
             response_data = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         raise RuntimeError(f"Gemini returned HTTP {exc.code}") from exc
@@ -1330,8 +1331,8 @@ def extract_with_fallback(transcript: str, existing: dict) -> tuple[dict, str, O
             local = validated_local_extraction(transcript, existing)
             structured = merge_local_evidence(structured, local, transcript)
             return structured_to_fields(structured), "gemini", structured.model_dump()
-        except (RuntimeError, ValidationError, ValueError):
-            pass
+        except (RuntimeError, ValidationError, ValueError) as exc:
+            logging.getLogger("uvicorn.error").warning("Gemini extraction failed, using local fallback: %s: %s", type(exc).__name__, str(exc)[:200])
     return validated_local_extraction(transcript, existing), "local_fallback", None
 
 
