@@ -11,12 +11,18 @@ import "./styles.css";
 type Vital = { value: string | number; status: string; updated_at: string };
 type PatientCase = {
   id: string; ambulance_id: string; ambulance_type: string; destination: string;
+  paramedic_name?: string; estimated_distance_km?: number; estimated_arrival_minutes?: number;
   patient: { age?: number; gender?: string; patient_id?: string };
   incident: { type?: string; location?: string; time?: string };
   observations: { timestamp: string; text: string; status: string }[];
   conditions: string[]; procedures: string[]; medications: { name: string; dosage?: string }[];
+  reported_symptoms: string[]; reported_injuries: string[]; clinical_categories: string[];
+  suspected_conditions: string[]; confirmed_diagnoses: string[]; missing_information: string[];
+  uncertain_fields: string[];
   vitals: Record<string, Vital>; vital_history: Record<string, string | number>[] & { timestamp: string }[];
   eta_minutes?: number; status: string; handover_status: string; acknowledged_at?: string;
+  ambulance_location?: { latitude: number; longitude: number; last_location_update: string; estimate_type: string };
+  location_status?: string; closed_at?: string; processing_engine: string;
   created_at: string; updated_at: string; pipeline_stage: string;
   events?: EventRow[];
 };
@@ -27,14 +33,6 @@ type EventRow = {
 };
 
 const API = "";
-const demoPhrases = [
-  "We have a 19-year-old male road accident patient.",
-  "Accident occurred at 10:15 am. Patient has a neck injury and active bleeding.",
-  "Blood pressure is 90/60, pulse 110, oxygen saturation 92%, oxygen administered.",
-  "Patient's BP has dropped to 80/50. Severe bleeding continues.",
-  "We are five minutes away from the hospital.",
-];
-
 async function api(path: string, options?: RequestInit) {
   const res = await fetch(`${API}${path}`, {
     headers: { "Content-Type": "application/json", ...(options?.headers || {}) },
@@ -56,7 +54,7 @@ interface BrowserSpeechRecognition {
   interimResults: boolean;
   lang: string;
   onresult: ((event: BrowserSpeechResultEvent) => void) | null;
-  onerror: (() => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
@@ -91,9 +89,11 @@ function App() {
   const [cases, setCases] = useState<PatientCase[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [connected, setConnected] = useState(true);
+  const [processingEngine, setProcessingEngine] = useState("unknown");
 
   useEffect(() => {
     api("/api/cases").then(setCases).catch(() => setConnected(false));
+    api("/api/health").then((health) => setProcessingEngine(health.medical_engine)).catch(() => setProcessingEngine("unknown"));
     const timer = window.setInterval(() => {
       api("/api/cases").then((data) => { setCases(data); setConnected(true); }).catch(() => setConnected(false));
     }, 3000);
@@ -130,12 +130,13 @@ function App() {
     setCases(data);
   }
 
-  const selected = cases.find((item) => item.id === selectedId) || cases[0];
+  const selected = cases.find((item) => item.id === selectedId && !item.closed_at)
+    || cases.find((item) => !item.closed_at);
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand"><div className="brand-mark"><HeartPulse size={21} /></div><span>PulseLink</span></div>
+        <div className="brand"><div className="brand-mark"><Siren size={21} /></div><span>PukarSaarthi</span></div>
         <nav>
           <button className={view === "overview" ? "active" : ""} onClick={() => setView("overview")}><LayoutDashboard />Overview</button>
           <button className={view === "ambulance" ? "active" : ""} onClick={() => setView("ambulance")}><Ambulance />Ambulance</button>
@@ -143,12 +144,12 @@ function App() {
         </nav>
         <div className="sidebar-status">
           <div className={connected ? "online" : "offline"}><span />{connected ? "Systems connected" : "Offline mode"}</div>
-          <small>Demo workspace</small>
+          <small>Emergency network</small>
         </div>
       </aside>
       <main>
         {view === "overview" && <Overview cases={cases} setView={setView} setSelectedId={setSelectedId} />}
-        {view === "ambulance" && <AmbulanceConsole cases={cases} selected={selected} setSelectedId={setSelectedId} refresh={refreshCases} />}
+        {view === "ambulance" && <AmbulanceConsole cases={cases} selected={selected} setSelectedId={setSelectedId} refresh={refreshCases} setProcessingEngine={setProcessingEngine} processingEngine={processingEngine} />}
         {view === "hospital" && <HospitalDashboard cases={cases} selected={selected} setSelectedId={setSelectedId} refresh={refreshCases} />}
       </main>
     </div>
@@ -164,43 +165,51 @@ function Topbar({ title, subtitle }: { title: string; subtitle: string }) {
   );
 }
 
+function caseSummary(c: PatientCase) {
+  return c.clinical_categories?.[0]
+    || c.reported_symptoms?.[0]
+    || c.reported_injuries?.[0]
+    || c.incident.type
+    || "Clinical details not recorded";
+}
+
+function distanceLabel(c: PatientCase) {
+  if (c.estimated_distance_km != null) return `~${c.estimated_distance_km} km straight-line`;
+  return c.ambulance_location ? "Estimate unavailable" : "Location unavailable";
+}
+
 function Overview({ cases, setView, setSelectedId }: { cases: PatientCase[]; setView: (v: "overview" | "ambulance" | "hospital") => void; setSelectedId: (id: string) => void }) {
-  async function initDemos(reset = true) {
-    await api("/api/demo/init", { method: "POST", body: JSON.stringify({ reset }) });
-  }
+  const activeCases = cases.filter((item) => !item.closed_at);
   return (
     <>
       <Topbar title="Control Overview" subtitle="Emergency network status" />
       <div className="content">
-        <div className="demo-controls">
-          <div><p className="eyebrow">Synthetic demonstration</p><b>Three independent emergency scenarios</b></div>
-          <button className="secondary" onClick={() => initDemos(true)}>Reset demo environment</button>
-        </div>
         <div className="metric-grid">
-          <Metric icon={<Ambulance />} label="Active ambulances" value={String(cases.length || 0)} tone="blue" />
-          <Metric icon={<Siren />} label="Incoming cases" value={String(cases.filter(c => c.handover_status !== "Acknowledged").length)} tone="orange" />
-          <Metric icon={<ClipboardCheck />} label="Acknowledged" value={String(cases.filter(c => c.handover_status === "Acknowledged").length)} tone="green" />
-          <Metric icon={<CircleAlert />} label="Need verification" value={String(cases.reduce((n, c) => n + (c.events || []).filter(e => e.verification_status === "pending_verification").length, 0))} tone="red" />
+          <Metric icon={<Ambulance />} label="Active ambulances" value={String(activeCases.length)} tone="blue" />
+          <Metric icon={<Siren />} label="Incoming cases" value={String(activeCases.filter(c => c.handover_status !== "Acknowledged").length)} tone="orange" />
+          <Metric icon={<ClipboardCheck />} label="Acknowledged" value={String(activeCases.filter(c => c.handover_status === "Acknowledged").length)} tone="green" />
+          <Metric icon={<CircleAlert />} label="Need verification" value={String(activeCases.reduce((n, c) => n + (c.events || []).filter(e => e.verification_status === "pending_verification").length, 0))} tone="red" />
         </div>
         <div className="overview-grid">
-          <section className="card route-card">
-            <div className="card-heading"><div><p className="eyebrow">Live operations</p><h2>Incoming ambulance</h2></div><button className="text-button" onClick={() => setView("hospital")}>Open hospital <ArrowRight /></button></div>
-            {cases.length ? <div className="overview-cases">{cases.slice(0, 3).map((c) => (
-              <button className="overview-case-row" key={c.id} onClick={() => { setSelectedId(c.id); setView("hospital"); }}>
-                <div className="case-row-icon"><Ambulance /></div>
-                <div><b>{c.ambulance_id}</b><p>{c.patient.age ? `${c.patient.age}y ${c.patient.gender || ""}` : "Patient pending"} · {c.ambulance_type}</p></div>
-                <span>{c.eta_minutes ? `${c.eta_minutes} min` : "ETA pending"}</span>
-                <ChevronRight />
-              </button>
-            ))}</div> : <EmptyState onStart={() => setView("ambulance")} />}
-          </section>
-          <section className="card">
-            <div className="card-heading"><div><p className="eyebrow">Network</p><h2>Hospital status</h2></div></div>
-            <div className="hospital-status">
-              <div className="hospital-icon"><Hospital /></div>
-              <div><h3>Apollo Emergency</h3><p><span className="green-dot" /> Trauma team ready</p></div>
-              <span className="eta-badge">ETA 5 min</span>
-            </div>
+          <section className="card ambulance-status-card">
+            <div className="card-heading"><div><p className="eyebrow">Live operations</p><h2>Ambulance Status</h2></div><button className="text-button" onClick={() => setView("hospital")}>Open hospital dashboard <ArrowRight /></button></div>
+            {activeCases.length ? <div className="ambulance-status-list">{activeCases.map((c) => {
+              const support = [
+                ...(c.reported_symptoms || []),
+                ...(c.reported_injuries || []),
+                ...(c.vitals.pulse ? [`Pulse ${c.vitals.pulse.value} bpm`] : []),
+                ...(c.vitals.spo2 ? [`SpO₂ ${c.vitals.spo2.value}%`] : []),
+              ].slice(0, 3);
+              return (
+                <button className="ambulance-status-row" key={c.id} onClick={() => { setSelectedId(c.id); setView("hospital"); }}>
+                  <div className="ambulance-number"><Ambulance /><strong>{c.ambulance_id}</strong><span>{c.ambulance_type}</span></div>
+                  <div className="ambulance-patient"><p className="label">Patient · {c.patient.patient_id || "Not provided"}</p><strong>{caseSummary(c)}</strong><small>{c.patient.age ? `${c.patient.age}y ${c.patient.gender || ""}` : "Demographics not provided"}</small><div className="condition-tags">{support.map((tag) => <span key={tag}>{tag}</span>)}</div></div>
+                  <div className="ambulance-meta"><p><span>Paramedic</span><b>{c.paramedic_name || "Not recorded"}</b></p><p><span>Status</span><b className="enroute-status">{c.status || "Status not recorded"}</b></p></div>
+                  <div className="ambulance-eta"><strong>{c.estimated_distance_km == null ? "—" : `${c.estimated_distance_km} km`}</strong><span>{c.estimated_distance_km == null ? distanceLabel(c) : "Approx. straight-line distance"}</span><strong>{c.eta_minutes ?? c.estimated_arrival_minutes ?? "—"}{c.eta_minutes != null || c.estimated_arrival_minutes != null ? " min" : ""}</strong><span>Estimated arrival</span>{c.ambulance_location && <small>{new Date(c.ambulance_location.last_location_update).toLocaleTimeString()}</small>}</div>
+                  <ChevronRight />
+                </button>
+              );
+            })}</div> : <EmptyState onStart={() => setView("ambulance")} />}
           </section>
         </div>
       </div>
@@ -213,91 +222,118 @@ function Metric({ icon, label, value, tone }: { icon: React.ReactNode; label: st
 }
 
 function EmptyState({ onStart }: { onStart: () => void }) {
-  return <div className="empty-state"><Ambulance /><h3>No active patient yet</h3><p>Start a simulated emergency case in the ambulance console.</p><button className="primary" onClick={onStart}>Start emergency case</button></div>;
+  return <div className="empty-state"><Ambulance /><h3>No active patient yet</h3><p>Register an ambulance to begin a patient handover.</p><button className="primary" onClick={onStart}>Register ambulance</button></div>;
 }
 
-function IncomingCase({ c, setView, setSelectedId }: { c: PatientCase; setView: (v: "overview" | "ambulance" | "hospital") => void; setSelectedId: (id: string) => void }) {
-  return (
-    <div className="incoming">
-      <div className="route"><div className="route-point">Amb</div><div className="route-line"><Ambulance /></div><div className="route-point hospital-point"><Hospital /></div></div>
-      <div className="incoming-details">
-        <div><p className="label">Case</p><h3>{c.id}</h3></div>
-        <div><p className="label">Patient</p><h3>{c.patient.age ? `${c.patient.age}y ${c.patient.gender || ""}` : "Details pending"}</h3></div>
-        <div><p className="label">Latest vitals</p><h3>{c.vitals.bp?.value || "--"} BP <span>{c.vitals.spo2?.value ? `${c.vitals.spo2.value}% SpO₂` : ""}</span></h3></div>
-        <button className="secondary" onClick={() => { setSelectedId(c.id); setView("hospital"); }}>Review report <ChevronRight /></button>
-      </div>
-    </div>
-  );
-}
-
-function AmbulanceConsole({ cases, selected, setSelectedId, refresh }: { cases: PatientCase[]; selected?: PatientCase; setSelectedId: (id: string) => void; refresh: () => Promise<void> }) {
+function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessingEngine, processingEngine }: { cases: PatientCase[]; selected?: PatientCase; setSelectedId: (id: string) => void; refresh: () => Promise<void>; setProcessingEngine: (engine: string) => void; processingEngine: string }) {
   const [creating, setCreating] = useState(false);
   const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState("");
   const [liveLine, setLiveLine] = useState("");
-  const [demoMode, setDemoMode] = useState(true);
   const [dictationText, setDictationText] = useState("");
-  const [inputMode, setInputMode] = useState<"wispr" | "browser" | "demo">("demo");
+  const [inputMode, setInputMode] = useState<"wispr" | "browser">("wispr");
   const [processing, setProcessing] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [locationMessage, setLocationMessage] = useState("");
+  const [locationTracking, setLocationTracking] = useState(false);
+  const [language, setLanguage] = useState("en-IN");
+  const [newCaseMode, setNewCaseMode] = useState(false);
+  const [registration, setRegistration] = useState({ ambulance_id: "", ambulance_type: "ALS", destination: "", paramedic_name: "", patient_id: "" });
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
-  const lastSubmissionRef = useRef("");
+  const debounceRef = useRef<number | null>(null);
+  const processedDraftRef = useRef("");
+  const wisprSubmittedRef = useRef("");
+  const submissionQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const transcriptInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const locationWatchRef = useRef<number | null>(null);
+  const lastLocationUpdateRef = useRef(0);
+
+  useEffect(() => {
+    if (inputMode === "wispr" && selected) transcriptInputRef.current?.focus();
+    if (selected?.processing_engine) setProcessingEngine(selected.processing_engine);
+    return () => {
+      if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
+    };
+  }, [selected?.id, inputMode]);
+
+  useEffect(() => {
+    wisprSubmittedRef.current = "";
+    processedDraftRef.current = "";
+    lastLocationUpdateRef.current = 0;
+    setDictationText("");
+    if (locationWatchRef.current != null) navigator.geolocation?.clearWatch(locationWatchRef.current);
+    locationWatchRef.current = null;
+    setLocationTracking(false);
+  }, [selected?.id]);
 
   async function createCase() {
+    setActionError("");
+    if (!registration.ambulance_id.trim()) {
+      setActionError("Enter the ambulance number before starting a patient case.");
+      return;
+    }
     setCreating(true);
     try {
       const c = await api("/api/cases", { method: "POST", body: JSON.stringify({
-        ambulance_id: "AMB-MH-01",
-        ambulance_type: "ALS",
-        destination: "Apollo Emergency",
-        incident_location: "Mumbai Western Expressway",
+        ambulance_id: registration.ambulance_id,
+        paramedic_name: registration.paramedic_name.trim() || null,
+        patient_id: registration.patient_id.trim() || null,
+        ambulance_type: registration.ambulance_type,
+        destination: registration.destination.trim() || null,
       }) });
       setSelectedId(c.id);
+      setNewCaseMode(false);
+      setRegistration({ ambulance_id: "", ambulance_type: "ALS", destination: "", paramedic_name: "", patient_id: "" });
       await refresh();
-    } finally { setCreating(false); }
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not create the patient case.");
+    } finally {
+      setCreating(false);
+    }
   }
 
-  async function initDemos() {
-    await api("/api/demo/init", { method: "POST", body: JSON.stringify({ reset: true }) });
-    await refresh();
-  }
-
-  async function submitTranscript(text: string, source = "demo") {
-    if (!selected) return;
+  function submitTranscript(text: string, source: "browser" | "wispr" | "manual", detectedLanguage?: string): Promise<void> {
+    if (!selected) return Promise.resolve();
     const normalized = text.trim();
-    if (!normalized) return;
-    if (lastSubmissionRef.current === `${selected.id}|${source}|${normalized}`) return;
-    lastSubmissionRef.current = `${selected.id}|${source}|${normalized}`;
+    if (!normalized) return Promise.resolve();
+    if (processedDraftRef.current === `${selected.id}|${source}|${normalized}`) return Promise.resolve();
+    const submissionId = crypto.randomUUID();
+    processedDraftRef.current = `${selected.id}|${source}|${normalized}`;
     setTranscript(text);
     setProcessing(true);
-    try {
-      await api(`/api/cases/${selected.id}/transcript`, {
-        method: "POST",
-        body: JSON.stringify({
-          transcript: text,
-          source,
-          language: source === "browser" ? "browser-detected" : null,
-        }),
-      });
-      await refresh();
-    } finally {
-      setProcessing(false);
-    }
+    const caseId = selected.id;
+    const process = async () => {
+      try {
+        const result = await api(`/api/cases/${caseId}/transcript`, {
+          method: "POST",
+          body: JSON.stringify({
+            transcript: text,
+            source,
+            transcript_id: submissionId,
+            language: detectedLanguage || null,
+          }),
+        });
+        setProcessingEngine(result.processing_engine || result.case?.processing_engine || "local_fallback");
+        setActionError("");
+        await refresh();
+      } catch (error) {
+        processedDraftRef.current = "";
+        setActionError(error instanceof Error ? error.message : "Transcript processing failed.");
+        throw error;
+      } finally {
+        setProcessing(false);
+      }
+    };
+    const queued = submissionQueueRef.current.then(process);
+    submissionQueueRef.current = queued.catch(() => undefined);
+    return queued;
   }
 
   function toggleMic() {
-    if (demoMode) {
-      setInputMode("demo");
-      setListening(!listening);
-      if (!listening) setLiveLine("Demo listening mode — choose a phrase");
-      else setLiveLine("");
-      return;
-    }
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Recognition) {
-      setDemoMode(true);
-      setInputMode("demo");
-      setListening(true);
-      setLiveLine("Browser speech not available — demo mode enabled");
+      setListening(false);
+      setLiveLine("Browser speech recognition is unavailable. Use desktop dictation in the transcript field.");
       return;
     }
     if (listening) {
@@ -308,7 +344,7 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh }: { cases: 
     const recognition = new Recognition();
     recognition.continuous = true;
     recognition.interimResults = true;
-    recognition.lang = "en-IN";
+    recognition.lang = language;
     recognition.onresult = (event) => {
       let interim = "";
       let finalText = "";
@@ -317,14 +353,152 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh }: { cases: 
         else interim += event.results[i][0].transcript;
       }
       setLiveLine(interim);
-      if (finalText) submitTranscript(finalText, "browser");
+      if (finalText.trim()) {
+        const utterance = finalText.trim();
+        setDictationText(utterance);
+        void submitTranscript(utterance, "browser", language).then(() => {
+          setDictationText((current) => {
+            if (current.trim() !== utterance) return current;
+            processedDraftRef.current = "";
+            return "";
+          });
+        }).catch(() => undefined);
+      }
     };
-    recognition.onerror = () => { setListening(false); setDemoMode(true); setLiveLine("Speech unavailable — demo mode enabled"); };
-    recognition.onend = () => setListening(false);
+    recognition.onerror = (event) => {
+      setListening(false);
+      setLiveLine(event.error === "not-allowed"
+        ? "Microphone permission denied. Allow microphone access or use desktop dictation."
+        : "Browser speech recognition stopped. Your transcript remains available in the input area.");
+    };
+    recognition.onend = () => {
+      setListening(false);
+      setLiveLine("");
+    };
     recognitionRef.current = recognition;
-    recognition.start();
     setInputMode("browser");
     setListening(true);
+    setLiveLine("Requesting microphone access...");
+    try {
+      recognition.start();
+    } catch {
+      setListening(false);
+      setLiveLine("Could not start browser speech recognition. Check microphone permissions.");
+    }
+  }
+
+  function onTranscriptChange(value: string) {
+    setDictationText(value);
+    if (inputMode !== "wispr" || !value.trim() || !selected) return;
+    if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
+    const submittedPrefix = wisprSubmittedRef.current;
+    const pausedDraft = value.startsWith(submittedPrefix)
+      ? value.slice(submittedPrefix.length).trim()
+      : value.trim();
+    if (!pausedDraft) return;
+    debounceRef.current = window.setTimeout(() => {
+      const currentPrefix = wisprSubmittedRef.current;
+      const currentDraft = value.startsWith(currentPrefix)
+        ? value.slice(currentPrefix.length).trim()
+        : value.trim();
+      if (!currentDraft) return;
+      const fullSubmittedText = value.trimEnd();
+      wisprSubmittedRef.current = fullSubmittedText;
+      void submitTranscript(currentDraft, "wispr").then(() => {
+        setDictationText((current) => {
+          const removable = current.startsWith(fullSubmittedText)
+            ? fullSubmittedText
+            : current.startsWith(currentDraft) ? currentDraft : "";
+          if (!removable) return current;
+          if (wisprSubmittedRef.current.startsWith(removable)) {
+            wisprSubmittedRef.current = wisprSubmittedRef.current.slice(removable.length).trimStart();
+          }
+          processedDraftRef.current = "";
+          return current.slice(removable.length).trimStart();
+        });
+      }).catch(() => undefined);
+    }, 1800);
+  }
+
+  async function processTranscriptNow() {
+    if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
+    if (!dictationText.trim()) return;
+    const submittedPrefix = wisprSubmittedRef.current;
+    const pendingText = inputMode === "wispr" && dictationText.startsWith(submittedPrefix)
+      ? dictationText.slice(submittedPrefix.length).trim()
+      : dictationText.trim();
+    if (!pendingText) return;
+    const submittedText = dictationText.trimEnd();
+    if (inputMode === "wispr") wisprSubmittedRef.current = submittedText;
+    try {
+      await submitTranscript(pendingText, inputMode === "wispr" ? "wispr" : "manual");
+      setDictationText((current) => {
+        const removable = current.startsWith(submittedText)
+          ? submittedText
+          : current.startsWith(pendingText) ? pendingText : "";
+        if (!removable) return current;
+        if (wisprSubmittedRef.current.startsWith(removable)) {
+          wisprSubmittedRef.current = wisprSubmittedRef.current.slice(removable.length).trimStart();
+        }
+        processedDraftRef.current = "";
+        return current.slice(removable.length).trimStart();
+      });
+    } catch {
+      return;
+    }
+  }
+
+  async function shareCurrentLocation() {
+    if (!selected) return;
+    if (locationWatchRef.current != null) {
+      navigator.geolocation?.clearWatch(locationWatchRef.current);
+      locationWatchRef.current = null;
+      setLocationTracking(false);
+      setLocationMessage("Location sharing stopped.");
+      return;
+    }
+    if (!navigator.geolocation) {
+      setLocationMessage("Location unavailable in this browser.");
+      return;
+    }
+    const caseId = selected.id;
+    setLocationMessage("Requesting permission to share ambulance location…");
+    locationWatchRef.current = navigator.geolocation.watchPosition(async (position) => {
+      if (Date.now() - lastLocationUpdateRef.current < 15000) return;
+      lastLocationUpdateRef.current = Date.now();
+      try {
+        await api(`/api/cases/${caseId}/location`, {
+          method: "POST",
+          body: JSON.stringify({
+            latitude: position.coords.latitude,
+            longitude: position.coords.longitude,
+          }),
+        });
+        await refresh();
+        setLocationMessage("Location sharing active. Distance is a straight-line approximation.");
+      } catch (error) {
+        setLocationMessage(error instanceof Error ? error.message : "Location could not be saved.");
+      }
+    }, (error) => {
+      setLocationMessage(error.code === error.PERMISSION_DENIED
+        ? "Location unavailable — permission was denied."
+        : "Location unavailable. Check device location settings and try again.");
+      if (locationWatchRef.current != null) navigator.geolocation?.clearWatch(locationWatchRef.current);
+      locationWatchRef.current = null;
+      setLocationTracking(false);
+    }, { enableHighAccuracy: true, timeout: 10000, maximumAge: 10000 });
+    setLocationTracking(true);
+  }
+
+  async function closeCurrentCase() {
+    if (!selected) return;
+    try {
+      await api(`/api/cases/${selected.id}/close`, { method: "POST" });
+      setSelectedId("");
+      await refresh();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not close the case.");
+    }
   }
 
   async function verify(eventId: string, field: string, value: string | number, correction = false) {
@@ -339,43 +513,60 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh }: { cases: 
 
   return (
     <>
-      <Topbar title="Ambulance Console" subtitle={selected?.ambulance_id || "No active ambulance"} />
+      <Topbar title="Ambulance Console" subtitle={selected?.ambulance_id || "Register an ambulance"} />
       <div className="content ambulance-layout">
         <div className="left-column">
-          {!selected ? (
-            <section className="card start-card"><div className="start-icon"><Ambulance /></div><p className="eyebrow">New emergency</p><h2>Start patient handover</h2><p>Create a new live case or load the three synthetic demonstrations.</p><button className="primary" disabled={creating} onClick={createCase}>{creating ? "Creating..." : "Start new patient"}</button><button className="secondary" onClick={initDemos}>Load three demo cases</button></section>
+          {(!selected || newCaseMode) ? (
+            <section className="card start-card">
+              <div className="start-icon"><Ambulance /></div><p className="eyebrow">Ambulance registration</p><h2>Start patient handover</h2>
+              <label className="registration-field">Ambulance number<input value={registration.ambulance_id} onChange={(event) => setRegistration({ ...registration, ambulance_id: event.target.value })} placeholder="e.g. TN-XX-1234" /></label>
+              <label className="registration-field">Ambulance type<select value={registration.ambulance_type} onChange={(event) => setRegistration({ ...registration, ambulance_type: event.target.value })}><option>ALS</option><option>BLS</option><option>Mobile ICU</option><option>Neonatal / Pediatric</option></select></label>
+              <label className="registration-field">Destination hospital <span>Optional</span><input value={registration.destination} onChange={(event) => setRegistration({ ...registration, destination: event.target.value })} placeholder="Receiving hospital" /></label>
+              <label className="registration-field">Paramedic name <span>Optional</span><input value={registration.paramedic_name} onChange={(event) => setRegistration({ ...registration, paramedic_name: event.target.value })} placeholder="Not required to start" /></label>
+              <label className="registration-field">Patient ID <span>Optional</span><input value={registration.patient_id} onChange={(event) => setRegistration({ ...registration, patient_id: event.target.value })} placeholder="Can be captured later" /></label>
+              {actionError && <p className="form-error">{actionError}</p>}
+              <button className="primary" disabled={creating} onClick={createCase}>{creating ? "Starting…" : "Start new patient case"}</button>
+              {selected && <button className="secondary" onClick={() => setNewCaseMode(false)}>Return to active case</button>}
+            </section>
           ) : (
             <>
-              {cases.length > 1 && (
-                <section className="card case-selector">
-                  <label htmlFor="active-case">Active patient case</label>
-                  <select id="active-case" value={selected.id} onChange={(event) => setSelectedId(event.target.value)}>
-                    {cases.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.patient.age ? `${item.patient.age}y ${item.patient.gender || ""}` : "Details pending"} · {item.ambulance_id}</option>)}
-                  </select>
-                </section>
-              )}
-              <section className="voice-card">
-                <div className="voice-heading"><div><p className="eyebrow">Voice capture</p><h2>{processing ? "Processing..." : listening ? "Listening..." : "Ready to listen"}</h2></div><button className={`demo-toggle ${demoMode ? "on" : ""}`} onClick={() => { setDemoMode(!demoMode); setInputMode(demoMode ? "browser" : "demo"); }}>{demoMode ? "Demo input" : "Browser speech"}</button></div>
-                <button className={`mic-button ${listening ? "listening" : ""}`} onClick={toggleMic}>{listening ? <MicOff /> : <Mic />}<span>{listening ? "Stop listening" : "Start listening"}</span></button>
-                <div className="transcript-box"><p className="label">Live transcription</p><p className={liveLine ? "live-text" : "placeholder"}>{liveLine || "Transcript appears here as the team speaks..."}</p></div>
-              </section>
-              <section className="card dictation-card">
-                <div className="card-heading"><div><p className="eyebrow">Desktop dictation input</p><h3>Wispr Flow / inserted text</h3></div><span className="demo-label">Text receives source: Wispr desktop</span></div>
+              {cases.filter((item) => !item.closed_at).length > 1 && <section className="card case-selector"><label htmlFor="active-case">Active patient case</label><select id="active-case" value={selected.id} onChange={(event) => { if (dictationText.trim() && !window.confirm("Discard the unprocessed transcript before changing ambulances?")) return; setDictationText(""); setSelectedId(event.target.value); }}>{cases.filter((item) => !item.closed_at).map((item) => <option key={item.id} value={item.id}>{item.ambulance_id} · {item.patient.patient_id || "Patient ID not provided"}</option>)}</select></section>}
+              <section className="card unified-voice-card">
+                <div className="card-heading voice-card-heading">
+                  <div><p className="eyebrow">Voice-first handover · {selected.ambulance_id}</p><h2>{processing ? "Processing completed speech…" : listening ? "Listening to paramedic…" : "Ready for voice input"}</h2><span className={`engine-indicator ${processingEngine === "gemini" ? "gemini" : ""}`}>{processingEngine === "gemini" ? "Gemini structured extraction" : processingEngine === "local_fallback" ? "Local extraction fallback" : "Medical extraction engine"}</span></div>
+                </div>
+                <div className="voice-mode-row">
+                  <button className={`input-mode-button ${inputMode === "wispr" ? "selected" : ""}`} onClick={() => { setInputMode("wispr"); setLiveLine(""); }}>Wispr Flow desktop</button>
+                  <button className={`input-mode-button ${inputMode === "browser" ? "selected" : ""}`} onClick={() => setInputMode("browser")}>Browser microphone</button>
+                  <label className="language-select">Speech language
+                    <select value={language} onChange={(event) => setLanguage(event.target.value)}>
+                      <option value="en-IN">English (India)</option><option value="hi-IN">Hindi</option><option value="ta-IN">Tamil</option>
+                    </select>
+                  </label>
+                </div>
+                {inputMode === "browser" && <button className={`mic-button ${listening ? "listening" : ""}`} onClick={toggleMic}>{listening ? <MicOff /> : <Mic />}<span>{listening ? "Stop listening" : "Start browser microphone"}</span></button>}
+                <label className="transcript-input-label" htmlFor="speech-transcript">Transcript · review or edit before processing</label>
                 <textarea
+                  ref={transcriptInputRef}
+                  id="speech-transcript"
                   value={dictationText}
-                  onChange={(event) => setDictationText(event.target.value)}
-                  onPaste={(event) => setInputMode("wispr")}
-                  onInput={() => setInputMode("wispr")}
-                  placeholder="Focus this field, then use the configured Wispr shortcut..."
+                  onFocus={() => { if (inputMode === "wispr") setLiveLine("Transcript field focused. Use your configured Wispr Flow shortcut."); }}
+                  onChange={(event) => onTranscriptChange(event.target.value)}
+                  onPaste={() => setInputMode("wispr")}
+                  placeholder={inputMode === "wispr"
+                    ? "This field is ready for Wispr Flow dictation. Use the shortcut configured in Wispr Flow (Windows default: Ctrl + Win). If you configured Caps Lock, use it here. PukarSaarthi does not launch or control Wispr."
+                    : "Browser-recognized speech appears here. You can edit the transcript before processing."}
                 />
                 <div className="dictation-actions">
-                  <span>Active source: <b>{inputMode === "wispr" ? "Wispr desktop dictation" : inputMode === "browser" ? "Browser microphone" : "Demo input"}</b></span>
-                  <button className="primary" disabled={!dictationText.trim() || processing} onClick={() => submitTranscript(dictationText, inputMode === "wispr" ? "wispr" : "manual").then(() => setDictationText(""))}>Process transcript</button>
+                  <span>{liveLine || (inputMode === "wispr" ? "Desktop dictation · automatically processes after a pause" : listening ? "Microphone active · completed utterances process automatically" : "Browser microphone is independent of Wispr Flow")}</span>
+                  <button className="primary" disabled={!dictationText.trim() || processing} onClick={() => void processTranscriptNow()}>Process now</button>
                 </div>
+                <div className="voice-note">Wispr inserts text into the focused field; use the shortcut configured in Wispr settings. Caps Lock works only if configured there. This page does not intercept Caps Lock or control external apps.</div>
+                {actionError && <p className="form-error">{actionError}</p>}
               </section>
-              {demoMode && (
-                <section className="card demo-card"><div className="card-heading"><div><p className="eyebrow">Simulated voice phrases</p><h3>Repeat the demo scenario</h3></div><span className="demo-label">Not live transcription</span></div><div className="phrase-list">{demoPhrases.map((phrase) => <button key={phrase} onClick={() => submitTranscript(phrase, "demo")}><Mic /><span>{phrase}</span><ChevronRight /></button>)}</div></section>
-              )}
+              <div className="ambulance-actions"><button className="secondary" onClick={() => setNewCaseMode(true)}>Register another ambulance</button><button className="secondary" onClick={shareCurrentLocation}>{locationTracking ? "Stop location sharing" : "Share current location"}</button><button className="secondary" onClick={closeCurrentCase}>Close this case</button></div>
+              {locationMessage && <p className="location-message">{locationMessage}</p>}
+              {selected.ambulance_location && <p className="location-message">Last location update: {new Date(selected.ambulance_location.last_location_update).toLocaleString()} · Approximate straight-line distance only.</p>}
               {transcript && <section className="card recent-transcript"><p className="label">Last submitted</p><p>{transcript}</p></section>}
             </>
           )}
@@ -383,8 +574,8 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh }: { cases: 
         {selected && (
           <div className="right-column">
             <section className="card patient-card">
-              <div className="card-heading"><div><p className="eyebrow">Current patient</p><h2>{selected.patient.age ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details pending"}</h2></div><span className="case-badge">{selected.id}</span></div>
-              <div className="patient-meta"><span><Ambulance /> {selected.ambulance_id}</span><span><UserRound /> {selected.ambulance_type}</span><span><Hospital /> {selected.destination}</span></div>
+              <div className="card-heading"><div><p className="eyebrow">Current patient · {caseSummary(selected)}</p><h2>{selected.patient.age ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details pending"}</h2></div><span className="case-badge">{selected.id}</span></div>
+              <div className="patient-meta"><span><Ambulance /> {selected.ambulance_id}</span><span><UserRound /> {selected.ambulance_type}</span><span><Hospital /> {selected.destination || "Hospital not provided"}</span></div>
               <Pipeline stage={selected.pipeline_stage} />
             </section>
             <VitalsCard c={selected} refresh={refresh} />
@@ -423,6 +614,11 @@ function ReportCard({ c }: { c: PatientCase }) {
   return <section className="card report-card"><div className="card-heading"><div><p className="eyebrow">Structured report</p><h3>Clinical handover</h3></div><ShieldCheck /></div>
     <div className="report-sections">
       <ReportSection title="Incident" text={c.incident.type || "Not recorded"} detail={c.incident.location || "Location pending"} />
+      <ReportSection title="Clinical category" text={c.clinical_categories?.join(", ") || "Not categorized"} detail="Derived from reported information; not a diagnosis" />
+      <ReportSection title="Reported symptoms" text={c.reported_symptoms?.join(", ") || "None recorded"} />
+      <ReportSection title="Reported injuries" text={c.reported_injuries?.join(", ") || "None recorded"} />
+      <ReportSection title="Explicitly stated suspected conditions" text={c.suspected_conditions?.join(", ") || "None reported"} />
+      <ReportSection title="Diagnosis stated in transcript" text={c.confirmed_diagnoses?.join(", ") || "None reported"} detail="Not independently verified by a clinician" />
       <ReportSection title="Observations" text={c.conditions.length ? c.conditions.join(", ") : "No observations yet"} />
       <ReportSection title="Procedures" text={c.procedures.length ? c.procedures.join(", ") : "None recorded"} />
       <ReportSection title="Medications" text={c.medications.length ? c.medications.map(m => `${m.name}${m.dosage ? ` ${m.dosage}` : ""}`).join(", ") : "None recorded"} />
@@ -444,6 +640,7 @@ function TimelineCard({ c }: { c: PatientCase }) {
 }
 
 function HospitalDashboard({ cases, selected, setSelectedId, refresh }: { cases: PatientCase[]; selected?: PatientCase; setSelectedId: (id: string) => void; refresh: () => Promise<void> }) {
+  const activeCases = cases.filter((item) => !item.closed_at);
   async function acknowledge() {
     if (!selected) return;
     await api(`/api/cases/${selected.id}/acknowledge`, { method: "POST" });
@@ -451,11 +648,29 @@ function HospitalDashboard({ cases, selected, setSelectedId, refresh }: { cases:
   }
   return (
     <>
-      <Topbar title="Hospital Dashboard" subtitle="Apollo Emergency" />
+      <Topbar title="Hospital Dashboard" subtitle={selected?.destination || "Incoming patient review"} />
       <div className="content hospital-layout">
-        <aside className="case-list"><div className="case-list-heading"><div><p className="eyebrow">Incoming</p><h2>Active ambulances</h2></div><span>{cases.length}</span></div>{cases.map(c => <button key={c.id} className={`case-row ${selected?.id === c.id ? "active" : ""}`} onClick={() => setSelectedId(c.id)}><div className="case-row-icon"><Ambulance /></div><div><h3>{c.id}</h3><p>{c.patient.age ? `${c.patient.age}y ${c.patient.gender || ""}` : "Patient pending"} · {c.ambulance_type}</p><span className={c.handover_status === "Acknowledged" ? "ack" : "incoming"}>{c.handover_status}</span></div><ChevronRight /></button>)}</aside>
+        <aside className="case-list">
+          <div className="case-list-heading"><div><p className="eyebrow">Incoming cases</p><h2>Ambulances</h2></div><span>{activeCases.length}</span></div>
+          {activeCases.map((c) => <button key={c.id} className={`case-row ${selected?.id === c.id ? "active" : ""}`} onClick={() => setSelectedId(c.id)}>
+            <div className="case-row-icon"><Ambulance /></div>
+            <div className="case-row-detail">
+              <h3>{c.ambulance_id}</h3>
+              <p>Patient ID: {c.patient.patient_id || "Not provided"}</p>
+              <p>{c.patient.age ? `${c.patient.age}-year-old ${c.patient.gender || "patient"}` : "Patient details not provided"}</p>
+              <p className="case-summary-text">{caseSummary(c)}</p>
+              <p>Paramedic: {c.paramedic_name || "Not provided"}</p>
+              <p>Status: {c.status || "Not provided"}</p>
+              <p>Distance: {distanceLabel(c)}</p>
+              <p>ETA: {c.eta_minutes ?? c.estimated_arrival_minutes ?? "Not available"}{c.eta_minutes != null || c.estimated_arrival_minutes != null ? " min" : ""}</p>
+              {c.ambulance_location && <small>Location updated {new Date(c.ambulance_location.last_location_update).toLocaleTimeString()}</small>}
+              <span className={c.handover_status === "Acknowledged" ? "ack" : "incoming"}>{c.handover_status}</span>
+            </div>
+            <ChevronRight />
+          </button>)}
+        </aside>
         {selected ? <div className="hospital-report">
-          <section className="card hospital-summary"><div><p className="eyebrow">Incoming patient</p><h2>{selected.patient.age ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details pending"}</h2><p>{selected.id} · {selected.ambulance_id}</p></div><div className="eta"><p>Estimated arrival</p><strong>{selected.eta_minutes ? `${selected.eta_minutes} min` : "Calculating"}</strong></div></section>
+          <section className="card hospital-summary"><div><p className="eyebrow">Incoming patient · {selected.ambulance_id}</p><h2>{selected.patient.age ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details not provided"}</h2><p>Patient ID: {selected.patient.patient_id || "Not provided"} · {caseSummary(selected)}</p><p>Paramedic: {selected.paramedic_name || "Not provided"} · Status: {selected.status || "Not provided"}</p></div><div className="eta"><p>ETA</p><strong>{selected.eta_minutes ?? selected.estimated_arrival_minutes ?? "Not available"}{selected.eta_minutes != null || selected.estimated_arrival_minutes != null ? " min" : ""}</strong><p>{distanceLabel(selected)}</p></div></section>
           <VitalsCard c={selected} refresh={refresh} />
           <ReportCard c={selected} />
           <div className="hospital-bottom"><TimelineCard c={selected} /><section className="card ack-card"><div className="ack-icon"><ClipboardCheck /></div><p className="eyebrow">Handover status</p><h3>{selected.handover_status}</h3><p>{selected.handover_status === "Acknowledged" ? `Acknowledged ${selected.acknowledged_at ? new Date(selected.acknowledged_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}` : "Review the report before accepting the patient handover."}</p><button className="primary" disabled={selected.handover_status === "Acknowledged"} onClick={acknowledge}><Check /> {selected.handover_status === "Acknowledged" ? "Acknowledged" : "Acknowledge handover"}</button></section></div>

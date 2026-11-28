@@ -1,8 +1,15 @@
 services:
   backend:
     build: ./backend
+    environment:
+      DATABASE_PATH: /app/data/ambulance.db
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      HOSPITAL_LATITUDE: ${HOSPITAL_LATITUDE:-}
+      HOSPITAL_LONGITUDE: ${HOSPITAL_LONGITUDE:-}
+      AVERAGE_TRAVEL_SPEED_KMH: ${AVERAGE_TRAVEL_SPEED_KMH:-30}
     volumes:
-      - ./data:/app/data
+      - pukarsaarthi_data:/app/data
     expose:
       - "8000"
 
@@ -12,3 +19,6 @@ services:
       - "8080:80"
     depends_on:
       - backend
+
+volumes:
+  pukarsaarthi_data:
