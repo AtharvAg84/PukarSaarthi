@@ -7,12 +7,21 @@ PukarSaarthi turns ambulance-team speech into a structured patient handover repo
 ## Features
 
 - **Ambulance console:** register each ambulance and its active patient case, capture speech, and review the report.
-- **Voice-first input:** use browser speech recognition or dictate into the focused transcript field with Wispr Flow or another desktop dictation tool.
+- **Voice-first input:** dictate into the focused transcript field with Wispr Flow; review or edit the inserted text before processing.
 - **Structured handover:** preserve the original transcript, extracted details, vital history, event timestamps, corrections, and verification state.
 - **Medical extraction:** optional Gemini structured extraction with validated local-rule fallback when Gemini is not configured or unavailable.
 - **Hospital dashboard:** distinguish incoming ambulances and their patients, inspect each case independently, and acknowledge handovers.
 - **Location estimates:** optionally share browser location; show approximate straight-line distance and ETA only when hospital coordinates are configured.
 - **Persistent storage:** SQLite data is stored in a named Docker volume.
+
+The sample records used by automated tests are synthetic. Do not enter real patient information; this prototype does not provide production authentication or patient-data security controls.
+
+## Project structure
+
+- `frontend/` — React, TypeScript, Vite UI, Wispr Flow text input, and Nginx configuration for the production container.
+- `backend/app/main.py` — FastAPI endpoints, Gemini/local extraction, Pydantic validation, case-scoped SQLite persistence, and WebSocket broadcasts.
+- `backend/tests/` — API and extraction tests, including case isolation, clarification, verification, and location estimates.
+- `docker-compose.yml` — frontend/backend services and the persistent SQLite volume.
 
 ## Quick start with Docker Compose
 
@@ -58,19 +67,31 @@ Open [http://localhost:5173](http://localhost:5173). Vite proxies `/api` and `/w
 ## Ambulance-to-hospital workflow
 
 1. In **Ambulance**, register an ambulance number and type. Paramedic name and patient ID are optional and can be entered when known.
-2. Select **Wispr Flow desktop** to focus the transcript field, or select **Browser microphone** and choose a speech language.
-3. Dictate or speak naturally. Wispr Flow inserts text into the focused field; PukarSaarthi does not launch or control Wispr Flow. Completed desktop dictation is processed after a short pause, and **Process now** is available for immediate submission.
+2. Open the ambulance case; its transcript field is focused and ready for Wispr Flow.
+3. Speak naturally through Wispr Flow. It inserts recognized text into the focused field; PukarSaarthi does not launch or control Wispr Flow. Completed dictation is processed after a short pause, and **Process now** is available for immediate submission.
 4. Review the transcript and structured report. Critical vital readings are retained in the timeline and marked for confirmation. Manual corrections are recorded without deleting the original event.
-5. In **Hospital**, select the ambulance number to review that patient's report and acknowledge the handover.
+5. In **Hospital**, select the ambulance number and choose **Review handover** before acknowledgement.
 6. If desired, share the ambulance device's location. Allow browser geolocation when prompted; select **Stop location sharing** to end updates.
 
 An ambulance can have only one active case at a time. Close the current case before assigning that ambulance to another patient. Cases and transcripts are scoped by case ID, and patient IDs cannot be reused.
 
+## Closed-case recovery and demo reset
+
+Closing a case releases its ambulance but keeps the case and event history in SQLite. Closed cases appear under **Closed cases** on the overview page; expand **View saved transcript history** to review recorded events. **Reopen case** restores the case to active use if that ambulance is not assigned to another active case. If it is assigned, the application reports the conflict and leaves both cases unchanged.
+
+Use **Reset demo cases** to restore the three built-in sample cases to their initial synthetic data. The confirmation explains that the demo cases' current histories will be replaced; all other cases are kept. This does not reset or delete user-created cases.
+
+## Hospital review and clarification
+
+The hospital dashboard does not acknowledge a case immediately. **Review handover** checks current vital verification, uncertain fields, medication dose gaps or conflicts, and outstanding clarification requests. It displays the relevant transcript and recorded values when available.
+
+Different readings in the vital timeline are treated as chronological changes, not contradictions; the latest value is identified separately. Missing age or patient ID is shown as optional information and does not by itself block acknowledgement. Required unresolved issues do block it.
+
+For a required issue, hospital staff can request clarification for that case. The ambulance console receives the field and reason. A paramedic selects **Reply through voice input**, then speaks or dictates a response through the usual transcript field. The response is stored as a new event linked to the request; original transcripts and readings remain in history. Hospital staff review the response and mark the request resolved, then review the updated handover again before acknowledging it.
+
 ## Voice input and Wispr Flow
 
-Browser speech recognition works independently of Wispr Flow where the browser supports the Web Speech API and microphone permissions are granted. English (India), Hindi, and Tamil are available in the language selector. Recognition accuracy depends on the browser and device and has not been clinically validated. If browser speech recognition is unavailable, the transcript field remains available for desktop dictation, keyboard input, or paste.
-
-Wispr Flow is desktop dictation, not a direct PukarSaarthi integration. On Windows, Wispr's documented default push-to-talk shortcut is **Ctrl + Win**; **Ctrl + Win + Space** activates hands-free mode. Shortcuts can be configured in Wispr Flow. If Caps Lock is configured there, the focused text field can receive its inserted text; the website does not intercept Caps Lock or start the external app.
+Wispr Flow is the only supported speech-input method in this version. It inserts recognized text into the focused transcript field; PukarSaarthi does not control or launch the desktop app. On Windows, Wispr's documented default push-to-talk shortcut is **Ctrl + Win**; **Ctrl + Win + Space** activates hands-free mode. Shortcuts can be configured in Wispr Flow. If Caps Lock is configured there, the focused text field can receive its inserted text; the website does not intercept Caps Lock or start the external app. You can still edit, paste, and submit transcript text manually.
 
 ### Testing voice input
 
@@ -85,7 +106,7 @@ The application records what was provided; these examples are not simulated inpu
 
 ## Medical data and processing
 
-The optional Gemini service receives a completed utterance and relevant case context, then returns structured JSON. Pydantic validation and transcript-evidence checks run before report updates. The API key remains in the backend environment and is never sent to the frontend. Missing keys, network failures, timeouts, rate limits, and invalid responses fall back to local extraction. The UI identifies the processing engine used for the case.
+Gemini is the primary medical language-understanding engine when a backend API key is configured. It receives a completed utterance and relevant case context, then returns structured JSON. Pydantic validation and transcript-evidence checks run before report updates; explicitly negated findings and diagnoses are not promoted to report facts. The API key remains in the backend environment and is never sent to the frontend. Missing keys, network failures, timeouts, rate limits, and invalid responses fall back to local extraction. The UI identifies the processing engine used for the case.
 
 The local extractor is intentionally limited and is not a substitute for clinical review. Neither Gemini nor local extraction should be treated as a diagnosis or treatment recommendation. Reported symptoms, suspected conditions, and explicitly stated diagnoses are stored as distinct categories.
 
@@ -113,8 +134,13 @@ The ambulance console requests permission through the browser Geolocation API an
 | `POST` | `/api/cases/{case_id}/verify` | Confirm or correct an extracted value |
 | `POST` | `/api/cases/{case_id}/corrections` | Save a validated manual correction |
 | `POST` | `/api/cases/{case_id}/location` | Update a case's ambulance coordinates |
+| `POST` | `/api/cases/{case_id}/handover-review` | Audit current issues before acknowledgement |
+| `POST` | `/api/cases/{case_id}/clarifications` | Send a case-scoped clarification request |
+| `POST` | `/api/cases/{case_id}/clarifications/{request_id}/resolve` | Resolve a reviewed paramedic response |
 | `POST` | `/api/cases/{case_id}/acknowledge` | Acknowledge the handover |
 | `POST` | `/api/cases/{case_id}/close` | Close a case and release its ambulance |
+| `POST` | `/api/cases/{case_id}/reopen` | Reactivate a closed case if its ambulance is available |
+| `POST` | `/api/demo/init` | Initialize or reset the built-in demo cases only |
 | `WS` | `/ws` | Receive case updates; REST polling is the fallback |
 
 ## Tests
@@ -127,13 +153,20 @@ python -m pip install -r requirements.txt
 pytest -q
 ```
 
-Tests cover case creation, extraction, vital history and validation, correction and verification, ambulance assignment conflicts, case isolation, approximate location estimates, and handover acknowledgement.
+Tests cover case creation, extraction and clinical categorization, vital history and validation, negated/uncertain findings, Gemini success and timeout/rate-limit/invalid-response fallback, concurrent transcript deduplication, SQLite persistence, case-scoped WebSocket updates, ambulance assignment conflicts, location estimates, clarification request/response/resolution, medication conflicts, and acknowledgement blocking.
+
+## Troubleshooting
+
+- **Docker command not found / daemon unavailable:** install and start Docker Desktop, then wait for the engine before running Compose.
+- **Frontend cannot reach the API in local development:** run FastAPI on port `8000` and Vite on port `5173`; the Vite proxy expects those defaults.
+- **Wispr Flow text is not appearing:** focus the transcript field, check the shortcut configured in Wispr Flow, or enter/correct text directly in the field.
+- **Location unavailable:** allow browser geolocation and configure valid hospital coordinates. Without coordinates, the ambulance position may be recorded but distance and ETA remain unavailable.
+- **Gemini unavailable:** confirm the backend `GEMINI_API_KEY` and network access. The UI identifies the local fallback when Gemini cannot process a transcript.
 
 ## Limitations
 
 - Docker Desktop must be installed and running for Compose deployment.
 - Gemini requires a valid API key and network access. The local fallback supports only basic extraction patterns.
-- Browser speech recognition availability and language accuracy vary by browser, device, and network.
-- Wispr Flow is not required and is not controlled by the website.
+- Wispr Flow is required for speech dictation and is not controlled by the website.
 - Distance and ETA are approximate straight-line estimates and must not be used for navigation.
 - SQLite and the in-process WebSocket manager are intended for a single-instance prototype. The app does not provide production authentication or patient-data security controls; use synthetic data only.

@@ -1,9 +1,14 @@
+import asyncio
 import os
 import sys
 import importlib
 import json
+import time
+from urllib.error import HTTPError
 from pathlib import Path
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -32,6 +37,7 @@ def test_create_event_extract_and_history(tmp_path):
     assert spoken.status_code == 200
     assert spoken.json()["case"]["patient"]["age"] == 19
     assert spoken.json()["case"]["patient"]["gender"] == "Male"
+    assert "Trauma reported" in spoken.json()["case"]["clinical_categories"]
 
     vitals = client.post(
         f"/api/cases/{case_id}/transcript",
@@ -68,9 +74,137 @@ def test_verification_correction_and_acknowledgement(tmp_path):
     assert corrected.json()["vital_history"][0]["spo2"] == 82
     assert any("Correction recorded" in item["text"] for item in corrected.json()["observations"])
 
+    review = client.post(f"/api/cases/{case['id']}/handover-review")
+    assert review.status_code == 200
+    assert review.json()["review"]["required_issues"] == []
     acknowledged = client.post(f"/api/cases/{case['id']}/acknowledge")
     assert acknowledged.status_code == 200
-    assert acknowledged.json()["handover_status"] == "Acknowledged"
+    assert acknowledged.json()["acknowledged"] is True
+    assert acknowledged.json()["case"]["handover_status"] == "Acknowledged"
+
+
+def test_handover_requires_clarification_and_preserves_vital_history(tmp_path):
+    client = make_client(tmp_path)
+    first = client.post("/api/cases", json={"ambulance_id": "TN-CLAR-01"}).json()
+    second = client.post("/api/cases", json={"ambulance_id": "TN-CLAR-02"}).json()
+    first_id = first["id"]
+    second_id = second["id"]
+
+    earlier = client.post(f"/api/cases/{first_id}/transcript", json={
+        "transcript": "Blood pressure is 90/60.", "source": "manual",
+    }).json()["event"]
+    later = client.post(f"/api/cases/{first_id}/transcript", json={
+        "transcript": "Blood pressure has dropped to 80/50.", "source": "manual",
+    }).json()["event"]
+    review = client.post(f"/api/cases/{first_id}/handover-review").json()["review"]
+    assert any(issue["field"] == "bp" and issue["required"] for issue in review["findings"])
+    trend = next(issue for issue in review["findings"] if issue["field"] == "trend:bp")
+    assert trend["required"] is False
+    assert any(issue["field"] == "patient_id" and not issue["required"] for issue in review["findings"])
+
+    blocked = client.post(f"/api/cases/{first_id}/acknowledge").json()
+    assert blocked["acknowledged"] is False
+    assert blocked["review_required"] is True
+    assert blocked["case"]["handover_status"] != "Acknowledged"
+
+    request = client.post(f"/api/cases/{first_id}/clarifications", json={
+        "field": "bp", "reason": "Please confirm the latest blood pressure reading.",
+    })
+    assert request.status_code == 200
+    request_id = request.json()["clarification"]["id"]
+    wrong_case = client.post(f"/api/cases/{second_id}/transcript", json={
+        "transcript": "Blood pressure rechecked: 80/50.",
+        "source": "manual",
+        "clarification_request_id": request_id,
+    })
+    assert wrong_case.status_code == 404
+
+    unclear_response = client.post(f"/api/cases/{first_id}/transcript", json={
+        "transcript": "The previous reading has been confirmed.",
+        "source": "manual",
+        "clarification_request_id": request_id,
+    })
+    assert unclear_response.status_code == 200
+    unresolved = client.post(
+        f"/api/cases/{first_id}/clarifications/{request_id}/resolve",
+    )
+    assert unresolved.status_code == 409
+    assert client.get(f"/api/cases/{first_id}").json()["clarification_requests"][0]["status"] == "response_received"
+
+    response = client.post(f"/api/cases/{first_id}/transcript", json={
+        "transcript": "Blood pressure rechecked. Latest blood pressure is 80/50.",
+        "source": "manual",
+        "clarification_request_id": request_id,
+    })
+    assert response.status_code == 200
+    assert response.json()["case"]["clarification_requests"][0]["status"] == "response_received"
+    clarification = client.post(
+        f"/api/cases/{first_id}/clarifications/{request_id}/resolve",
+    )
+    assert clarification.status_code == 200
+    resolved = clarification.json()
+    assert resolved["vitals"]["bp"]["value"] == "80/50"
+    assert resolved["vitals"]["bp"]["status"] == "confirmed"
+    assert resolved["clarification_requests"][0]["status"] == "resolved"
+    assert resolved["vital_history"][0]["bp"] == "90/60"
+    assert resolved["vital_history"][1]["bp"] == "80/50"
+    assert resolved["events"][0]["source_transcript"] == "Blood pressure is 90/60."
+    assert resolved["events"][0]["requires_verification"][0]["status"] == "superseded"
+    assert resolved["events"][1]["source_transcript"] == "Blood pressure has dropped to 80/50."
+
+    final_review = client.post(f"/api/cases/{first_id}/handover-review").json()["review"]
+    assert final_review["can_acknowledge"] is True
+    final_ack = client.post(f"/api/cases/{first_id}/acknowledge").json()
+    assert final_ack["acknowledged"] is True
+    assert client.get(f"/api/cases/{second_id}").json()["vitals"] == {}
+
+
+def test_review_flags_conflicting_medication_doses(tmp_path):
+    client = make_client(tmp_path)
+    main = importlib.import_module("app.main")
+    case = {
+        "patient": {"age": 40, "patient_id": "PL-40"},
+        "vitals": {},
+        "vital_history": [],
+        "medications": [
+            {"name": "Aspirin", "dosage": "75 mg"},
+            {"name": "Aspirin", "dosage": "150 mg"},
+        ],
+        "clarification_requests": [],
+        "uncertain_fields": [],
+    }
+    review = main.handover_review(case, [])
+    medication_issue = next(issue for issue in review["required_issues"] if issue["field"] == "medication:aspirin")
+    assert medication_issue["required"] is True
+
+
+def test_review_flags_transcript_report_mismatch(tmp_path):
+    client = make_client(tmp_path)
+    main = importlib.import_module("app.main")
+    case = {
+        "patient": {"age": 58, "patient_id": "PL-58"},
+        "vitals": {
+            "bp": {
+                "value": "80/50",
+                "status": "confirmed",
+                "updated_at": "2026-01-01T10:00:00+00:00",
+            },
+        },
+        "vital_history": [],
+        "medications": [],
+        "clarification_requests": [],
+        "uncertain_fields": [],
+    }
+    events = [{
+        "id": "EVT-MISMATCH",
+        "timestamp": "2026-01-01T10:01:00+00:00",
+        "source_transcript": "Blood pressure is 90/60.",
+        "extracted": {"bp": "90/60"},
+        "requires_verification": [],
+    }]
+    review = main.handover_review(case, events)
+    mismatch = next(issue for issue in review["required_issues"] if issue["field"] == "bp")
+    assert "differs between transcript and report" in mismatch["title"]
 
 
 def test_ambulance_assignments_are_unique_and_released_after_close(tmp_path):
@@ -93,6 +227,39 @@ def test_ambulance_assignments_are_unique_and_released_after_close(tmp_path):
     }).status_code == 409
     reopened = client.post("/api/cases", json={"ambulance_id": "TN-XX-1234"})
     assert reopened.status_code == 200
+
+
+def test_closed_case_can_be_reopened_without_losing_history_or_stealing_ambulance(tmp_path):
+    client = make_client(tmp_path)
+    original = client.post("/api/cases", json={"ambulance_id": "AMB-RECOVER-01"}).json()
+    submitted = client.post(
+        f"/api/cases/{original['id']}/transcript",
+        json={
+            "transcript": "Blood pressure is 90/60.",
+            "source": "manual",
+            "transcript_id": "recover-history-1",
+        },
+    )
+    assert submitted.status_code == 200
+    assert client.post(f"/api/cases/{original['id']}/close").status_code == 200
+
+    replacement = client.post("/api/cases", json={"ambulance_id": "AMB-RECOVER-01"})
+    assert replacement.status_code == 200
+    conflict = client.post(f"/api/cases/{original['id']}/reopen")
+    assert conflict.status_code == 409
+    assert client.get(f"/api/cases/{original['id']}").json()["closed_at"]
+
+    assert client.post(f"/api/cases/{replacement.json()['id']}/close").status_code == 200
+    with client.websocket_connect("/ws") as websocket:
+        reopened = client.post(f"/api/cases/{original['id']}/reopen")
+        update = websocket.receive_json()
+    assert reopened.status_code == 200
+    assert update["type"] == "case_reopened"
+    assert update["case"]["id"] == original["id"]
+    assert "closed_at" not in reopened.json()
+    assert reopened.json()["status"] == "Case active"
+    assert reopened.json()["events"][0]["source_transcript"] == "Blood pressure is 90/60."
+    assert client.post("/api/cases", json={"ambulance_id": "AMB-RECOVER-01"}).status_code == 409
 
 
 def test_location_estimate_is_approximate_and_case_scoped(monkeypatch, tmp_path):
@@ -154,9 +321,25 @@ def test_three_demo_cases_are_isolated_and_reset(tmp_path):
     assert repeated.json()["duplicate"] is True
     event_count = len(repeated.json()["case"]["events"])
 
+    custom = client.post("/api/cases", json={
+        "ambulance_id": "AMB-CUSTOM-01",
+        "patient_id": "SYNTH-CUSTOM-01",
+    }).json()
+    custom_update = client.post(
+        f"/api/cases/{custom['id']}/transcript",
+        json={
+            "transcript": "Pulse is 104.",
+            "source": "manual",
+            "transcript_id": "custom-case-history-1",
+        },
+    )
+    assert custom_update.status_code == 200
+
     reset = client.post("/api/demo/init", json={"reset": True}).json()
     assert len(reset) == 3
     assert all(case["patient"]["age"] in (19, 58, 7) for case in reset)
+    preserved_custom = client.get(f"/api/cases/{custom['id']}").json()
+    assert preserved_custom["events"][0]["source_transcript"] == "Pulse is 104."
 
 
 def test_missing_pediatric_bp_is_not_fabricated_and_manual_correction_persists(tmp_path):
@@ -211,6 +394,282 @@ def test_local_extractor_rejects_out_of_range_vitals(tmp_path):
     assert "pulse" not in result["case"]["vitals"]
     assert "bp" in result["event"]["extracted"]["uncertain_fields"]
     assert "pulse" in result["event"]["extracted"]["uncertain_fields"]
+
+
+def test_negated_medical_statements_are_not_promoted_to_report_facts():
+    main = importlib.import_module("app.main")
+    transcript = (
+        "Patient denies chest pain and has no active bleeding. "
+        "Blood pressure is not 90/60. Oxygen not administered. "
+        "The patient was not diagnosed with sepsis and is not a 58-year-old male. "
+        "The patient was not intubated and is not controlling the bleeding."
+    )
+    fields = main.extract_medical(transcript, {})["fields"]
+    assert fields["reported_symptoms"] == []
+    assert fields["reported_injuries"] == []
+    assert "age" not in fields
+    assert "gender" not in fields
+    assert "bp" not in fields
+    assert fields.get("procedures", []) == []
+    assert fields["confirmed_diagnoses"] == []
+
+    positive = main.extract_medical("The doctor diagnosed the patient with sepsis.", {})["fields"]
+    assert positive["confirmed_diagnoses"] == ["sepsis"]
+    suspected = main.extract_medical("Possible cardiac issue reported.", {})["fields"]
+    assert suspected["suspected_conditions"] == ["cardiac issue"]
+    assert suspected["confirmed_diagnoses"] == []
+
+    structured = main.GeminiMedicalExtraction(
+        reported_symptoms=["chest pain"],
+        reported_injuries=["active bleeding"],
+        confirmed_diagnoses=["sepsis"],
+        procedures_performed=["oxygen administration"],
+    )
+    main.validate_gemini_facts(structured, transcript)
+    assert structured.reported_symptoms == []
+    assert structured.reported_injuries == []
+    assert structured.confirmed_diagnoses == []
+    assert structured.procedures_performed == []
+
+
+def test_health_endpoint_starts_without_gemini_key(monkeypatch, tmp_path):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    client = make_client(tmp_path)
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["gemini_configured"] is False
+    assert health.json()["medical_engine"] == "local_fallback"
+
+
+@pytest.mark.parametrize("failure", ["timeout", "rate_limit", "invalid_response"])
+def test_gemini_failures_use_local_extraction(monkeypatch, tmp_path, failure):
+    client = make_client(tmp_path)
+    main = importlib.import_module("app.main")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+
+    class InvalidResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "candidates": [{
+                    "content": {"parts": [{"text": '{"unexpected": true}'}]},
+                }],
+            }).encode()
+
+    def fail_or_respond(_request, timeout):
+        assert timeout == 12
+        if failure == "timeout":
+            raise TimeoutError("simulated timeout")
+        if failure == "rate_limit":
+            raise HTTPError("https://example.invalid", 429, "rate limited", {}, None)
+        return InvalidResponse()
+
+    monkeypatch.setattr(main, "urlopen", fail_or_respond)
+    case = client.post("/api/cases", json={"ambulance_id": f"AMB-{failure}"}).json()
+    result = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={"transcript": "Pulse is 110.", "source": "manual", "transcript_id": failure},
+    )
+    assert result.status_code == 200
+    assert result.json()["processing_engine"] == "local_fallback"
+    assert result.json()["case"]["vitals"]["pulse"]["value"] == 110
+
+
+def test_concurrent_duplicate_transcripts_are_extracted_once(monkeypatch, tmp_path):
+    client = make_client(tmp_path)
+    main = importlib.import_module("app.main")
+    case = client.post("/api/cases", json={"ambulance_id": "AMB-IDEMPOTENT"}).json()
+    original_extract = main.extract_with_fallback
+    calls = 0
+
+    def slow_extract(transcript, existing):
+        nonlocal calls
+        calls += 1
+        time.sleep(0.05)
+        return original_extract(transcript, existing)
+
+    monkeypatch.setattr(main, "extract_with_fallback", slow_extract)
+
+    async def submit_twice():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as api:
+            payload = {
+                "transcript": "Pulse is 110.",
+                "source": "manual",
+                "transcript_id": "same-segment",
+            }
+            return await asyncio.gather(
+                api.post(f"/api/cases/{case['id']}/transcript", json=payload),
+                api.post(f"/api/cases/{case['id']}/transcript", json=payload),
+            )
+
+    responses = asyncio.run(submit_twice())
+    assert all(response.status_code == 200 for response in responses)
+    assert calls == 1
+    assert len(client.get(f"/api/cases/{case['id']}").json()["events"]) == 1
+
+
+def test_uncertain_gemini_medication_is_kept_as_a_required_review_issue(monkeypatch, tmp_path):
+    client = make_client(tmp_path)
+    main = importlib.import_module("app.main")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+    structured = main.GeminiMedicalExtraction(
+        medications_mentioned=[
+            main.GeminiMedication(name="Aspirin", dosage="75 mg", uncertain=True),
+        ],
+    ).model_dump()
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(structured)}]},
+                }],
+            }).encode()
+
+    monkeypatch.setattr(main, "urlopen", lambda *_args, **_kwargs: FakeResponse())
+    case = client.post("/api/cases", json={"ambulance_id": "AMB-UNCERTAIN-MED"}).json()
+    result = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={
+            "transcript": "Aspirin 75 mg was possibly administered, but I am unsure.",
+            "source": "manual",
+            "transcript_id": "uncertain-aspirin",
+        },
+    )
+    assert result.status_code == 200
+    assert result.json()["processing_engine"] == "gemini"
+    assert result.json()["case"]["medications"] == []
+    assert "medication:aspirin" in result.json()["case"]["uncertain_fields"]
+    review = client.post(f"/api/cases/{case['id']}/handover-review").json()["review"]
+    assert any(
+        finding["field"] == "medication:aspirin" and finding["required"]
+        for finding in review["findings"]
+    )
+
+
+def test_gemini_incremental_updates_context_deduplicate_and_broadcast(monkeypatch, tmp_path):
+    main = importlib.import_module("app.main")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+    requests = []
+
+    class FakeResponse:
+        def __init__(self, structured):
+            self.structured = structured
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(self.structured)}]},
+                }],
+            }).encode()
+
+    def fake_urlopen(request, timeout):
+        assert timeout == 12
+        prompt = json.loads(request.data.decode("utf-8"))["contents"][0]["parts"][0]["text"]
+        prompt = json.loads(prompt)
+        requests.append(prompt)
+        if "58-year-old" in prompt["new_transcript"]:
+            structured = main.GeminiMedicalExtraction(
+                patient_demographics=main.GeminiDemographics(age=58, gender="female"),
+                reported_symptoms=["chest pain"],
+                vitals=main.GeminiVitals(bp="150/95"),
+            )
+        else:
+            structured = main.GeminiMedicalExtraction(
+                vitals=main.GeminiVitals(bp="140/90", pulse=102),
+            )
+        return FakeResponse(structured.model_dump())
+
+    monkeypatch.setattr(main, "urlopen", fake_urlopen)
+    with make_client(tmp_path) as client:
+        case = client.post("/api/cases", json={
+            "ambulance_id": "AMB-GEMINI-CONTEXT",
+            "patient_id": "SYNTH-GEMINI-01",
+        }).json()
+        with client.websocket_connect("/ws") as websocket:
+            first = client.post(
+                f"/api/cases/{case['id']}/transcript",
+                json={
+                    "transcript": "Patient is a 58-year-old female with chest pain. Blood pressure is 150/95.",
+                    "source": "manual",
+                    "transcript_id": "gemini-context-1",
+                },
+            )
+            first_update = websocket.receive_json()
+            second = client.post(
+                f"/api/cases/{case['id']}/transcript",
+                json={
+                    "transcript": "Blood pressure now 140/90. Pulse is 102.",
+                    "source": "manual",
+                    "transcript_id": "gemini-context-2",
+                },
+            )
+            second_update = websocket.receive_json()
+            duplicate = client.post(
+                f"/api/cases/{case['id']}/transcript",
+                json={
+                    "transcript": "Blood pressure now 140/90. Pulse is 102.",
+                    "source": "manual",
+                    "transcript_id": "gemini-context-2",
+                },
+            )
+
+    assert first.status_code == second.status_code == duplicate.status_code == 200
+    assert first.json()["processing_engine"] == second.json()["processing_engine"] == "gemini"
+    assert duplicate.json()["duplicate"] is True
+    assert len(requests) == 2
+    assert requests[1]["existing_context"]["patient"]["age"] == 58
+    assert requests[1]["existing_context"]["vitals"]["bp"]["value"] == "150/95"
+    assert second.json()["case"]["vitals"]["bp"]["value"] == "140/90"
+    assert second.json()["case"]["vital_history"][0]["bp"] == "150/95"
+    assert second.json()["case"]["vital_history"][1]["bp"] == "140/90"
+    assert first_update["case"]["id"] == second_update["case"]["id"] == case["id"]
+
+
+def test_sqlite_persistence_and_case_scoped_websocket_updates(tmp_path):
+    main = importlib.import_module("app.main")
+    with make_client(tmp_path) as client:
+        first = client.post("/api/cases", json={"ambulance_id": "AMB-WS-01"}).json()
+        second = client.post("/api/cases", json={"ambulance_id": "AMB-WS-02"}).json()
+        with client.websocket_connect("/ws") as websocket:
+            response = client.post(
+                f"/api/cases/{first['id']}/transcript",
+                json={
+                    "transcript": "Blood pressure is 90/60.",
+                    "source": "manual",
+                    "transcript_id": "ws-update",
+                },
+            )
+            assert response.status_code == 200
+            update = websocket.receive_json()
+        assert update["type"] == "case_updated"
+        assert update["case"]["id"] == first["id"]
+        assert all(event["case_id"] == first["id"] for event in update["case"]["events"])
+
+    with TestClient(main.app) as reopened:
+        saved = reopened.get(f"/api/cases/{first['id']}").json()
+        isolated = reopened.get(f"/api/cases/{second['id']}").json()
+    assert saved["vitals"]["bp"]["value"] == "90/60"
+    assert saved["events"][0]["source_transcript"] == "Blood pressure is 90/60."
+    assert isolated["vitals"] == {}
 
 
 def test_gemini_response_is_validated_and_key_stays_in_backend_header(monkeypatch, tmp_path):

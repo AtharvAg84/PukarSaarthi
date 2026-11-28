@@ -2,13 +2,26 @@ import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity, Ambulance, ArrowRight, Check, ChevronRight, CircleAlert,
-  ClipboardCheck, HeartPulse, Hospital, LayoutDashboard, Mic, MicOff,
+  ClipboardCheck, HeartPulse, Hospital, LayoutDashboard,
   Radio, RefreshCw, ShieldCheck, Siren, Stethoscope, UserRound, Wifi,
   WifiOff, X,
 } from "lucide-react";
 import "./styles.css";
 
 type Vital = { value: string | number; status: string; updated_at: string };
+type ClarificationRequest = {
+  id: string; field: string; reason: string; status: "requested" | "response_received" | "resolved";
+  requested_at: string; responded_at?: string; response_event_id?: string; response_transcript?: string;
+  resolved_at?: string;
+};
+type ReviewFinding = {
+  field: string; title: string; detail: string; required: boolean;
+  evidence: { timestamp?: string; transcript?: string; value?: string | number }[];
+};
+type HandoverReview = {
+  findings: ReviewFinding[]; required_issues: ReviewFinding[]; can_acknowledge: boolean;
+  reviewed_at: string; reviewed_event_ids: string[];
+};
 type PatientCase = {
   id: string; ambulance_id: string; ambulance_type: string; destination: string;
   paramedic_name?: string; estimated_distance_km?: number; estimated_arrival_minutes?: number;
@@ -23,11 +36,13 @@ type PatientCase = {
   eta_minutes?: number; status: string; handover_status: string; acknowledged_at?: string;
   ambulance_location?: { latitude: number; longitude: number; last_location_update: string; estimate_type: string };
   location_status?: string; closed_at?: string; processing_engine: string;
+  clarification_requests?: ClarificationRequest[];
+  handover_review?: { reviewed_at: string; reviewed_event_ids: string[]; findings: ReviewFinding[] } | null;
   created_at: string; updated_at: string; pipeline_stage: string;
   events?: EventRow[];
 };
 type EventRow = {
-  id: string; timestamp: string; source_transcript: string; verification_status: string;
+  id: string; timestamp: string; source_transcript: string; verification_status: string; event_type?: string;
   requires_verification: { field: string; value: string | number; status: string }[];
   extracted: Record<string, unknown>; correction?: { action: string; value: string; timestamp: string };
 };
@@ -40,31 +55,6 @@ async function api(path: string, options?: RequestInit) {
   });
   if (!res.ok) throw new Error((await res.json()).detail || "Request failed");
   return res.json();
-}
-
-declare global {
-  interface Window {
-    SpeechRecognition?: new () => BrowserSpeechRecognition;
-    webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
-  }
-}
-
-interface BrowserSpeechRecognition {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((event: BrowserSpeechResultEvent) => void) | null;
-  onerror: ((event: { error: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-interface BrowserSpeechResultEvent {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: { isFinal: boolean; [index: number]: { transcript: string } };
-  };
 }
 
 function Pipeline({ stage }: { stage: string }) {
@@ -90,6 +80,9 @@ function App() {
   const [selectedId, setSelectedId] = useState("");
   const [connected, setConnected] = useState(true);
   const [processingEngine, setProcessingEngine] = useState("unknown");
+  const [recoveryError, setRecoveryError] = useState("");
+  const [reopeningCaseId, setReopeningCaseId] = useState("");
+  const [resettingDemo, setResettingDemo] = useState(false);
 
   useEffect(() => {
     api("/api/cases").then(setCases).catch(() => setConnected(false));
@@ -130,13 +123,48 @@ function App() {
     setCases(data);
   }
 
+  async function resetDemoCases() {
+    if (!window.confirm("Restore the three built-in demo cases? Their current demo transcripts and handover history will be replaced. All other cases will be kept.")) return;
+    setRecoveryError("");
+    setResettingDemo(true);
+    try {
+      const demoCases: PatientCase[] = await api("/api/demo/init", {
+        method: "POST",
+        body: JSON.stringify({ reset: true }),
+      });
+      const demoIds = new Set(demoCases.map((item) => item.id));
+      setCases((current) => [...demoCases, ...current.filter((item) => !demoIds.has(item.id))]
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at)));
+    } catch (error) {
+      setRecoveryError(error instanceof Error ? error.message : "Could not reset the demo cases.");
+    } finally {
+      setResettingDemo(false);
+    }
+  }
+
+  async function reopenCase(caseId: string) {
+    setRecoveryError("");
+    setReopeningCaseId(caseId);
+    try {
+      const reopened: PatientCase = await api(`/api/cases/${caseId}/reopen`, { method: "POST" });
+      setCases((current) => [reopened, ...current.filter((item) => item.id !== caseId)]
+        .sort((a, b) => b.updated_at.localeCompare(a.updated_at)));
+      setSelectedId(caseId);
+      setView("ambulance");
+    } catch (error) {
+      setRecoveryError(error instanceof Error ? error.message : "Could not reopen the case.");
+    } finally {
+      setReopeningCaseId("");
+    }
+  }
+
   const selected = cases.find((item) => item.id === selectedId && !item.closed_at)
     || cases.find((item) => !item.closed_at);
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand"><div className="brand-mark"><Siren size={21} /></div><span>PukarSaarthi</span></div>
+        <div className="brand"><div className="brand-mark"><HeartPulse size={21} /></div><span>PukarSaarthi</span></div>
         <nav>
           <button className={view === "overview" ? "active" : ""} onClick={() => setView("overview")}><LayoutDashboard />Overview</button>
           <button className={view === "ambulance" ? "active" : ""} onClick={() => setView("ambulance")}><Ambulance />Ambulance</button>
@@ -148,7 +176,7 @@ function App() {
         </div>
       </aside>
       <main>
-        {view === "overview" && <Overview cases={cases} setView={setView} setSelectedId={setSelectedId} />}
+        {view === "overview" && <Overview cases={cases} setView={setView} setSelectedId={setSelectedId} onResetDemo={resetDemoCases} onReopen={reopenCase} recoveryError={recoveryError} reopeningCaseId={reopeningCaseId} resettingDemo={resettingDemo} />}
         {view === "ambulance" && <AmbulanceConsole cases={cases} selected={selected} setSelectedId={setSelectedId} refresh={refreshCases} setProcessingEngine={setProcessingEngine} processingEngine={processingEngine} />}
         {view === "hospital" && <HospitalDashboard cases={cases} selected={selected} setSelectedId={setSelectedId} refresh={refreshCases} />}
       </main>
@@ -178,8 +206,18 @@ function distanceLabel(c: PatientCase) {
   return c.ambulance_location ? "Estimate unavailable" : "Location unavailable";
 }
 
-function Overview({ cases, setView, setSelectedId }: { cases: PatientCase[]; setView: (v: "overview" | "ambulance" | "hospital") => void; setSelectedId: (id: string) => void }) {
+function Overview({ cases, setView, setSelectedId, onResetDemo, onReopen, recoveryError, reopeningCaseId, resettingDemo }: {
+  cases: PatientCase[];
+  setView: (v: "overview" | "ambulance" | "hospital") => void;
+  setSelectedId: (id: string) => void;
+  onResetDemo: () => Promise<void>;
+  onReopen: (caseId: string) => Promise<void>;
+  recoveryError: string;
+  reopeningCaseId: string;
+  resettingDemo: boolean;
+}) {
   const activeCases = cases.filter((item) => !item.closed_at);
+  const closedCases = cases.filter((item) => !!item.closed_at);
   return (
     <>
       <Topbar title="Control Overview" subtitle="Emergency network status" />
@@ -192,7 +230,7 @@ function Overview({ cases, setView, setSelectedId }: { cases: PatientCase[]; set
         </div>
         <div className="overview-grid">
           <section className="card ambulance-status-card">
-            <div className="card-heading"><div><p className="eyebrow">Live operations</p><h2>Ambulance Status</h2></div><button className="text-button" onClick={() => setView("hospital")}>Open hospital dashboard <ArrowRight /></button></div>
+            <div className="card-heading"><div><p className="eyebrow">Live operations</p><h2>Ambulance Status</h2></div><div className="overview-actions"><button className="secondary" disabled={resettingDemo} onClick={() => void onResetDemo()}><RefreshCw size={14} />{resettingDemo ? "Resetting demo…" : "Reset demo cases"}</button><button className="text-button" onClick={() => setView("hospital")}>Open hospital dashboard <ArrowRight /></button></div></div>
             {activeCases.length ? <div className="ambulance-status-list">{activeCases.map((c) => {
               const support = [
                 ...(c.reported_symptoms || []),
@@ -212,6 +250,24 @@ function Overview({ cases, setView, setSelectedId }: { cases: PatientCase[]; set
             })}</div> : <EmptyState onStart={() => setView("ambulance")} />}
           </section>
         </div>
+        {recoveryError && <p className="form-error recovery-error">{recoveryError}</p>}
+        <section className="card closed-cases-card">
+          <div className="card-heading"><div><p className="eyebrow">Case history</p><h2>Closed cases</h2></div><span className="closed-case-count">{closedCases.length}</span></div>
+          {closedCases.length ? <div className="closed-case-list">{closedCases.map((c) => (
+            <article className="closed-case-row" key={c.id}>
+              <div className="closed-case-info">
+                <strong>{c.ambulance_id}</strong>
+                <span>Patient · {c.patient.patient_id || "Not provided"} · {caseSummary(c)}</span>
+                <small>Closed {new Date(c.closed_at!).toLocaleString()} · {c.events?.length || 0} recorded events</small>
+                <details>
+                  <summary>View saved transcript history</summary>
+                  {c.events?.length ? <ol>{c.events.map((event) => <li key={event.id}><time>{new Date(event.timestamp).toLocaleString()}</time><p>{event.source_transcript}</p></li>)}</ol> : <p className="muted-text">No transcript events were recorded.</p>}
+                </details>
+              </div>
+              <button className="secondary" disabled={reopeningCaseId === c.id} onClick={() => void onReopen(c.id)}>{reopeningCaseId === c.id ? "Reopening…" : "Reopen case"}</button>
+            </article>
+          ))}</div> : <p className="closed-cases-empty">Closed cases will remain available here with their recorded history.</p>}
+        </section>
       </div>
     </>
   );
@@ -225,21 +281,22 @@ function EmptyState({ onStart }: { onStart: () => void }) {
   return <div className="empty-state"><Ambulance /><h3>No active patient yet</h3><p>Register an ambulance to begin a patient handover.</p><button className="primary" onClick={onStart}>Register ambulance</button></div>;
 }
 
+function AmbulanceClarifications({ requests, onReply }: { requests: ClarificationRequest[]; onReply: (request: ClarificationRequest) => void }) {
+  return <section className="card clarification-inbox"><div className="card-heading"><div><p className="eyebrow">Hospital message</p><h3>Clarification requests</h3></div><CircleAlert /></div>{requests.map((request) => <div className="clarification-inbox-row" key={request.id}><div><strong>{request.field}</strong><p>{request.reason}</p>{request.response_transcript && <blockquote>{request.response_transcript}</blockquote>}<span className={`clarification-status ${request.status}`}>{request.status.replace("_", " ")}</span></div>{request.status !== "resolved" && <button className="secondary" onClick={() => onReply(request)}>{request.status === "response_received" ? "Add clarification detail" : "Reply through voice input"}</button>}</div>)}</section>;
+}
+
 function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessingEngine, processingEngine }: { cases: PatientCase[]; selected?: PatientCase; setSelectedId: (id: string) => void; refresh: () => Promise<void>; setProcessingEngine: (engine: string) => void; processingEngine: string }) {
   const [creating, setCreating] = useState(false);
-  const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState("");
   const [liveLine, setLiveLine] = useState("");
   const [dictationText, setDictationText] = useState("");
-  const [inputMode, setInputMode] = useState<"wispr" | "browser">("wispr");
   const [processing, setProcessing] = useState(false);
   const [actionError, setActionError] = useState("");
   const [locationMessage, setLocationMessage] = useState("");
   const [locationTracking, setLocationTracking] = useState(false);
-  const [language, setLanguage] = useState("en-IN");
   const [newCaseMode, setNewCaseMode] = useState(false);
+  const [replyingToId, setReplyingToId] = useState("");
   const [registration, setRegistration] = useState({ ambulance_id: "", ambulance_type: "ALS", destination: "", paramedic_name: "", patient_id: "" });
-  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const debounceRef = useRef<number | null>(null);
   const processedDraftRef = useRef("");
   const wisprSubmittedRef = useRef("");
@@ -249,16 +306,17 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
   const lastLocationUpdateRef = useRef(0);
 
   useEffect(() => {
-    if (inputMode === "wispr" && selected) transcriptInputRef.current?.focus();
+    if (selected) transcriptInputRef.current?.focus();
     if (selected?.processing_engine) setProcessingEngine(selected.processing_engine);
     return () => {
       if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
     };
-  }, [selected?.id, inputMode]);
+  }, [selected?.id]);
 
   useEffect(() => {
     wisprSubmittedRef.current = "";
     processedDraftRef.current = "";
+    setReplyingToId("");
     lastLocationUpdateRef.current = 0;
     setDictationText("");
     if (locationWatchRef.current != null) navigator.geolocation?.clearWatch(locationWatchRef.current);
@@ -292,7 +350,7 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
     }
   }
 
-  function submitTranscript(text: string, source: "browser" | "wispr" | "manual", detectedLanguage?: string): Promise<void> {
+  function submitTranscript(text: string, source: "wispr" | "manual", clarificationRequestId?: string): Promise<void> {
     if (!selected) return Promise.resolve();
     const normalized = text.trim();
     if (!normalized) return Promise.resolve();
@@ -310,11 +368,12 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
             transcript: text,
             source,
             transcript_id: submissionId,
-            language: detectedLanguage || null,
+            clarification_request_id: clarificationRequestId || null,
           }),
         });
         setProcessingEngine(result.processing_engine || result.case?.processing_engine || "local_fallback");
         setActionError("");
+        if (clarificationRequestId) setReplyingToId("");
         await refresh();
       } catch (error) {
         processedDraftRef.current = "";
@@ -329,67 +388,9 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
     return queued;
   }
 
-  function toggleMic() {
-    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!Recognition) {
-      setListening(false);
-      setLiveLine("Browser speech recognition is unavailable. Use desktop dictation in the transcript field.");
-      return;
-    }
-    if (listening) {
-      recognitionRef.current?.stop();
-      setListening(false);
-      return;
-    }
-    const recognition = new Recognition();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = language;
-    recognition.onresult = (event) => {
-      let interim = "";
-      let finalText = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        if (event.results[i].isFinal) finalText += event.results[i][0].transcript;
-        else interim += event.results[i][0].transcript;
-      }
-      setLiveLine(interim);
-      if (finalText.trim()) {
-        const utterance = finalText.trim();
-        setDictationText(utterance);
-        void submitTranscript(utterance, "browser", language).then(() => {
-          setDictationText((current) => {
-            if (current.trim() !== utterance) return current;
-            processedDraftRef.current = "";
-            return "";
-          });
-        }).catch(() => undefined);
-      }
-    };
-    recognition.onerror = (event) => {
-      setListening(false);
-      setLiveLine(event.error === "not-allowed"
-        ? "Microphone permission denied. Allow microphone access or use desktop dictation."
-        : "Browser speech recognition stopped. Your transcript remains available in the input area.");
-    };
-    recognition.onend = () => {
-      setListening(false);
-      setLiveLine("");
-    };
-    recognitionRef.current = recognition;
-    setInputMode("browser");
-    setListening(true);
-    setLiveLine("Requesting microphone access...");
-    try {
-      recognition.start();
-    } catch {
-      setListening(false);
-      setLiveLine("Could not start browser speech recognition. Check microphone permissions.");
-    }
-  }
-
   function onTranscriptChange(value: string) {
     setDictationText(value);
-    if (inputMode !== "wispr" || !value.trim() || !selected) return;
+    if (!value.trim() || !selected) return;
     if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
     const submittedPrefix = wisprSubmittedRef.current;
     const pausedDraft = value.startsWith(submittedPrefix)
@@ -404,7 +405,7 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
       if (!currentDraft) return;
       const fullSubmittedText = value.trimEnd();
       wisprSubmittedRef.current = fullSubmittedText;
-      void submitTranscript(currentDraft, "wispr").then(() => {
+      void submitTranscript(currentDraft, "wispr", replyingToId || undefined).then(() => {
         setDictationText((current) => {
           const removable = current.startsWith(fullSubmittedText)
             ? fullSubmittedText
@@ -424,14 +425,14 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
     if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
     if (!dictationText.trim()) return;
     const submittedPrefix = wisprSubmittedRef.current;
-    const pendingText = inputMode === "wispr" && dictationText.startsWith(submittedPrefix)
+    const pendingText = dictationText.startsWith(submittedPrefix)
       ? dictationText.slice(submittedPrefix.length).trim()
       : dictationText.trim();
     if (!pendingText) return;
     const submittedText = dictationText.trimEnd();
-    if (inputMode === "wispr") wisprSubmittedRef.current = submittedText;
+    wisprSubmittedRef.current = submittedText;
     try {
-      await submitTranscript(pendingText, inputMode === "wispr" ? "wispr" : "manual");
+      await submitTranscript(pendingText, "wispr", replyingToId || undefined);
       setDictationText((current) => {
         const removable = current.startsWith(submittedText)
           ? submittedText
@@ -501,6 +502,12 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
     }
   }
 
+  function replyToClarification(request: ClarificationRequest) {
+    setReplyingToId(request.id);
+    setLiveLine(`Replying to hospital clarification: ${request.field}`);
+    transcriptInputRef.current?.focus();
+  }
+
   async function verify(eventId: string, field: string, value: string | number, correction = false) {
     if (!selected) return;
     const corrected = correction ? window.prompt(`Correct ${field}`, String(value)) : String(value);
@@ -530,36 +537,24 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
             </section>
           ) : (
             <>
+              {(selected.clarification_requests || []).length > 0 && <AmbulanceClarifications requests={selected.clarification_requests || []} onReply={replyToClarification} />}
               {cases.filter((item) => !item.closed_at).length > 1 && <section className="card case-selector"><label htmlFor="active-case">Active patient case</label><select id="active-case" value={selected.id} onChange={(event) => { if (dictationText.trim() && !window.confirm("Discard the unprocessed transcript before changing ambulances?")) return; setDictationText(""); setSelectedId(event.target.value); }}>{cases.filter((item) => !item.closed_at).map((item) => <option key={item.id} value={item.id}>{item.ambulance_id} · {item.patient.patient_id || "Patient ID not provided"}</option>)}</select></section>}
               <section className="card unified-voice-card">
                 <div className="card-heading voice-card-heading">
-                  <div><p className="eyebrow">Voice-first handover · {selected.ambulance_id}</p><h2>{processing ? "Processing completed speech…" : listening ? "Listening to paramedic…" : "Ready for voice input"}</h2><span className={`engine-indicator ${processingEngine === "gemini" ? "gemini" : ""}`}>{processingEngine === "gemini" ? "Gemini structured extraction" : processingEngine === "local_fallback" ? "Local extraction fallback" : "Medical extraction engine"}</span></div>
+                  <div><p className="eyebrow">Wispr Flow handover · {selected.ambulance_id}{replyingToId ? " · Clarification response" : ""}</p><h2>{processing ? "Processing completed speech…" : replyingToId ? "Responding to hospital clarification" : "Ready for Wispr Flow dictation"}</h2><span className={`engine-indicator ${processingEngine === "gemini" ? "gemini" : ""}`}>{processingEngine === "gemini" ? "Gemini structured extraction" : processingEngine === "local_fallback" ? "Local extraction fallback" : "Medical extraction engine"}</span></div>
                 </div>
-                <div className="voice-mode-row">
-                  <button className={`input-mode-button ${inputMode === "wispr" ? "selected" : ""}`} onClick={() => { setInputMode("wispr"); setLiveLine(""); }}>Wispr Flow desktop</button>
-                  <button className={`input-mode-button ${inputMode === "browser" ? "selected" : ""}`} onClick={() => setInputMode("browser")}>Browser microphone</button>
-                  <label className="language-select">Speech language
-                    <select value={language} onChange={(event) => setLanguage(event.target.value)}>
-                      <option value="en-IN">English (India)</option><option value="hi-IN">Hindi</option><option value="ta-IN">Tamil</option>
-                    </select>
-                  </label>
-                </div>
-                {inputMode === "browser" && <button className={`mic-button ${listening ? "listening" : ""}`} onClick={toggleMic}>{listening ? <MicOff /> : <Mic />}<span>{listening ? "Stop listening" : "Start browser microphone"}</span></button>}
-                <label className="transcript-input-label" htmlFor="speech-transcript">Transcript · review or edit before processing</label>
+                <label className="transcript-input-label" htmlFor="speech-transcript">{replyingToId ? `Clarification reply · ${selected.clarification_requests?.find((item) => item.id === replyingToId)?.field || "requested field"}` : "Transcript · review or edit before processing"}</label>
                 <textarea
                   ref={transcriptInputRef}
                   id="speech-transcript"
                   value={dictationText}
-                  onFocus={() => { if (inputMode === "wispr") setLiveLine("Transcript field focused. Use your configured Wispr Flow shortcut."); }}
+                  onFocus={() => setLiveLine("Transcript field focused. Use your configured Wispr Flow shortcut.")}
                   onChange={(event) => onTranscriptChange(event.target.value)}
-                  onPaste={() => setInputMode("wispr")}
-                  placeholder={inputMode === "wispr"
-                    ? "This field is ready for Wispr Flow dictation. Use the shortcut configured in Wispr Flow (Windows default: Ctrl + Win). If you configured Caps Lock, use it here. PukarSaarthi does not launch or control Wispr."
-                    : "Browser-recognized speech appears here. You can edit the transcript before processing."}
+                  placeholder="This field is ready for Wispr Flow dictation. Use the shortcut configured in Wispr Flow (Windows default: Ctrl + Win). If you configured Caps Lock, use it here. PukarSaarthi does not launch or control Wispr."
                 />
                 <div className="dictation-actions">
-                  <span>{liveLine || (inputMode === "wispr" ? "Desktop dictation · automatically processes after a pause" : listening ? "Microphone active · completed utterances process automatically" : "Browser microphone is independent of Wispr Flow")}</span>
-                  <button className="primary" disabled={!dictationText.trim() || processing} onClick={() => void processTranscriptNow()}>Process now</button>
+                  <span>{liveLine || "Wispr Flow text processes automatically after a pause"}</span>
+                  <button className="primary" disabled={!dictationText.trim() || processing} onClick={() => void processTranscriptNow()}>{replyingToId ? "Send clarification response" : "Process now"}</button>
                 </div>
                 <div className="voice-note">Wispr inserts text into the focused field; use the shortcut configured in Wispr settings. Caps Lock works only if configured there. This page does not intercept Caps Lock or control external apps.</div>
                 {actionError && <p className="form-error">{actionError}</p>}
@@ -636,15 +631,123 @@ function VerificationCard({ c, verify }: { c: PatientCase; verify: (eventId: str
 }
 
 function TimelineCard({ c }: { c: PatientCase }) {
-  return <section className="card timeline-card"><div className="card-heading"><div><p className="eyebrow">Chronological record</p><h3>Event timeline</h3></div><Radio /></div><div className="timeline">{c.observations.length ? [...c.observations].reverse().map((observation, i) => <div className="timeline-item" key={`${observation.timestamp}-${i}`}><span /><div><time>{new Date(observation.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time><p>{observation.text}</p><b className={observation.status === "confirmed" ? "green-text" : "amber-text"}>{observation.status === "confirmed" ? "Confirmed" : "Pending verification"}</b></div></div>) : <p className="placeholder">No events recorded yet.</p>}</div></section>;
+  return <section className="card timeline-card"><div className="card-heading"><div><p className="eyebrow">Chronological record</p><h3>Event timeline</h3></div><Radio /></div><div className="timeline">{c.observations.length ? [...c.observations].reverse().map((observation, i) => <div className="timeline-item" key={`${observation.timestamp}-${i}`}><span /><div><time>{new Date(observation.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time><p>{observation.text}</p><b className={observation.status === "confirmed" ? "green-text" : observation.status === "superseded" ? "muted-text" : "amber-text"}>{observation.status === "confirmed" ? "Confirmed" : observation.status === "superseded" ? "Superseded by newer reading" : "Pending verification"}</b></div></div>) : <p className="placeholder">No events recorded yet.</p>}</div></section>;
+}
+
+function HandoverReviewPanel({ review, current, requests, loading, error, onRequest, onResolve }: {
+  review: HandoverReview | null; current: boolean; requests: ClarificationRequest[]; loading: boolean; error: string;
+  onRequest: (finding: ReviewFinding) => Promise<void>; onResolve: (requestId: string) => Promise<void>;
+}) {
+  return <section className="card handover-review-panel">
+    <div className="card-heading"><div><p className="eyebrow">Clinical handover check</p><h3>Review and clarification</h3></div><ClipboardCheck /></div>
+    {!review && <p className="review-guidance">Start a review to check verification status, recorded trends, missing optional details, and clarification requests before acknowledgement.</p>}
+    {review && !current && <p className="review-stale">New case information arrived after this review. Review the updated report before acknowledging.</p>}
+    {review && current && <div className="review-findings">
+      {review.findings.length ? review.findings.map((finding, index) => {
+        const openRequest = requests.find((request) =>
+          request.field.toLowerCase() === finding.field.toLowerCase()
+          && request.status !== "resolved",
+        );
+        return <article className={`review-finding ${finding.required ? "required" : "informational"}`} key={`${finding.field}-${index}`}>
+          <div className="review-finding-heading"><strong>{finding.title}</strong><span>{finding.required ? "Action required" : "For awareness"}</span></div>
+          <p>{finding.detail}</p>
+          {finding.evidence.map((item, evidenceIndex) => <blockquote key={`${item.timestamp}-${evidenceIndex}`}>
+            {item.transcript && <span>“{item.transcript}”</span>}
+            {item.value != null && <b>Recorded value: {item.value}</b>}
+            {item.timestamp && <time>{new Date(item.timestamp).toLocaleString()}</time>}
+          </blockquote>)}
+          {finding.required && !openRequest && <button className="secondary" disabled={loading} onClick={() => void onRequest(finding)}>Request clarification from ambulance</button>}
+        </article>;
+      }) : <p className="review-clear">No unresolved required issues were found. Review the report and acknowledge when ready.</p>}
+      <p className="review-timestamp">Reviewed {new Date(review.reviewed_at).toLocaleString()}</p>
+    </div>}
+    {requests.length > 0 && <div className="clarification-list"><h4>Clarification requests</h4>{requests.map((request) => <article className="clarification-review-row" key={request.id}>
+      <div><strong>{request.field}</strong><p>{request.reason}</p><span className={`clarification-status ${request.status}`}>{request.status.replace("_", " ")}</span></div>
+      {request.response_transcript && <blockquote><b>Paramedic response</b><span>“{request.response_transcript}”</span><time>{request.responded_at ? new Date(request.responded_at).toLocaleString() : ""}</time></blockquote>}
+      {request.status === "response_received" && <button className="confirm" disabled={loading} onClick={() => void onResolve(request.id)}>Mark clarification resolved</button>}
+    </article>)}</div>}
+    {error && <p className="form-error">{error}</p>}
+  </section>;
 }
 
 function HospitalDashboard({ cases, selected, setSelectedId, refresh }: { cases: PatientCase[]; selected?: PatientCase; setSelectedId: (id: string) => void; refresh: () => Promise<void> }) {
+  const [review, setReview] = useState<HandoverReview | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState("");
   const activeCases = cases.filter((item) => !item.closed_at);
+  const currentEventIds = (selected?.events || []).map((event) => event.id);
+  const reviewIsCurrent = !!selected?.handover_review && !!review
+    && selected.handover_review.reviewed_at === review.reviewed_at
+    && review.reviewed_event_ids.length === currentEventIds.length
+    && review.reviewed_event_ids.every((id) => currentEventIds.includes(id));
+
+  useEffect(() => {
+    setReview(null);
+    setReviewError("");
+  }, [selected?.id]);
+
+  async function startReview() {
+    if (!selected) return;
+    setReviewLoading(true);
+    setReviewError("");
+    try {
+      const result = await api(`/api/cases/${selected.id}/handover-review`, { method: "POST" });
+      setReview(result.review);
+      await refresh();
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : "Could not review this handover.");
+    } finally {
+      setReviewLoading(false);
+    }
+  }
+
+  async function requestClarification(issue: ReviewFinding) {
+    if (!selected) return;
+    setReviewLoading(true);
+    setReviewError("");
+    try {
+      await api(`/api/cases/${selected.id}/clarifications`, {
+        method: "POST",
+        body: JSON.stringify({ field: issue.field, reason: issue.detail }),
+      });
+      setReview(null);
+      await refresh();
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : "Could not send the clarification request.");
+    } finally {
+      setReviewLoading(false);
+    }
+  }
+
+  async function resolveClarification(requestId: string) {
+    if (!selected) return;
+    setReviewLoading(true);
+    setReviewError("");
+    try {
+      await api(`/api/cases/${selected.id}/clarifications/${requestId}/resolve`, { method: "POST" });
+      setReview(null);
+      await refresh();
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : "Could not resolve this clarification.");
+    } finally {
+      setReviewLoading(false);
+    }
+  }
+
   async function acknowledge() {
     if (!selected) return;
-    await api(`/api/cases/${selected.id}/acknowledge`, { method: "POST" });
-    await refresh();
+    setReviewLoading(true);
+    setReviewError("");
+    try {
+      const result = await api(`/api/cases/${selected.id}/acknowledge`, { method: "POST" });
+      if (result.acknowledged) setReview(null);
+      else setReview(result.review);
+      await refresh();
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : "Could not acknowledge this handover.");
+    } finally {
+      setReviewLoading(false);
+    }
   }
   return (
     <>
@@ -673,7 +776,16 @@ function HospitalDashboard({ cases, selected, setSelectedId, refresh }: { cases:
           <section className="card hospital-summary"><div><p className="eyebrow">Incoming patient · {selected.ambulance_id}</p><h2>{selected.patient.age ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details not provided"}</h2><p>Patient ID: {selected.patient.patient_id || "Not provided"} · {caseSummary(selected)}</p><p>Paramedic: {selected.paramedic_name || "Not provided"} · Status: {selected.status || "Not provided"}</p></div><div className="eta"><p>ETA</p><strong>{selected.eta_minutes ?? selected.estimated_arrival_minutes ?? "Not available"}{selected.eta_minutes != null || selected.estimated_arrival_minutes != null ? " min" : ""}</strong><p>{distanceLabel(selected)}</p></div></section>
           <VitalsCard c={selected} refresh={refresh} />
           <ReportCard c={selected} />
-          <div className="hospital-bottom"><TimelineCard c={selected} /><section className="card ack-card"><div className="ack-icon"><ClipboardCheck /></div><p className="eyebrow">Handover status</p><h3>{selected.handover_status}</h3><p>{selected.handover_status === "Acknowledged" ? `Acknowledged ${selected.acknowledged_at ? new Date(selected.acknowledged_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}` : "Review the report before accepting the patient handover."}</p><button className="primary" disabled={selected.handover_status === "Acknowledged"} onClick={acknowledge}><Check /> {selected.handover_status === "Acknowledged" ? "Acknowledged" : "Acknowledge handover"}</button></section></div>
+          <HandoverReviewPanel
+            review={review}
+            current={reviewIsCurrent}
+            requests={selected.clarification_requests || []}
+            loading={reviewLoading}
+            error={reviewError}
+            onRequest={requestClarification}
+            onResolve={resolveClarification}
+          />
+          <div className="hospital-bottom"><TimelineCard c={selected} /><section className="card ack-card"><div className="ack-icon"><ClipboardCheck /></div><p className="eyebrow">Handover status</p><h3>{selected.handover_status}</h3><p>{selected.handover_status === "Acknowledged" ? `Acknowledged ${selected.acknowledged_at ? new Date(selected.acknowledged_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}` : reviewIsCurrent ? review?.can_acknowledge ? "Review complete. Confirm acknowledgement to finish the handover." : "Resolve each required clarification before acknowledgement." : "Review the current report and any unresolved information before accepting the handover."}</p><button className="primary" disabled={selected.handover_status === "Acknowledged" || reviewLoading || (reviewIsCurrent && !review?.can_acknowledge)} onClick={() => reviewIsCurrent && review?.can_acknowledge ? void acknowledge() : void startReview()}>{selected.handover_status === "Acknowledged" ? <><Check /> Acknowledged</> : reviewIsCurrent && review?.can_acknowledge ? <><Check /> Acknowledge handover</> : reviewIsCurrent ? "Resolve required issues" : "Review handover"}</button>{reviewError && <p className="form-error">{reviewError}</p>}</section></div>
         </div> : <div className="card empty-hospital"><Hospital /><h2>No incoming cases</h2><p>Start an emergency in the ambulance console.</p></div>}
       </div>
     </>

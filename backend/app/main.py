@@ -111,6 +111,7 @@ class ConnectionManager:
 
 
 manager = ConnectionManager()
+transcript_locks: dict[str, asyncio.Lock] = {}
 
 
 def configured_float(name: str) -> Optional[float]:
@@ -176,9 +177,15 @@ class CaseCreate(BaseModel):
 
 class TranscriptInput(BaseModel):
     transcript: str
-    source: Literal["browser", "wispr", "manual", "demo"] = "browser"
+    source: Literal["browser", "wispr", "manual", "demo"] = "wispr"
     transcript_id: Optional[str] = None
     language: Optional[str] = None
+    clarification_request_id: Optional[str] = None
+
+
+class ClarificationInput(BaseModel):
+    field: str = Field(min_length=1, max_length=100)
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class VerificationInput(BaseModel):
@@ -255,26 +262,74 @@ def clean_text(value):
     return re.sub(r"\s+", " ", value).strip()
 
 
+def match_is_negated(transcript: str, match: re.Match) -> bool:
+    prefix = re.split(r"[.!?;]", transcript[max(0, match.start() - 60):match.start()])[-1]
+    suffix = transcript[match.end():match.end() + 36]
+    negations = list(re.finditer(
+        r"\b(?:no|not|never|deny|denies|denied|without|negative for|ruled out|absence of)\b",
+        prefix,
+    ))
+    return bool(
+        negations
+        and len(re.findall(r"\w+", prefix[negations[-1].end():])) <= 4
+        or re.match(r"\s*(?:is\s+)?(?:not present|absent|denied|ruled out|not reported)\b", suffix)
+    )
+
+
+def explicitly_reported(transcript: str, phrase: str) -> bool:
+    normalized = clean_text(transcript).lower()
+    expression = re.escape(phrase.lower()).replace(r"\ ", r"\s+")
+    return any(
+        not match_is_negated(normalized, match)
+        for match in re.finditer(rf"(?<!\w){expression}(?!\w)", normalized)
+    )
+
+
+def explicitly_confirmed_diagnosis(transcript: str, diagnosis: str) -> bool:
+    expression = re.escape(clean_text(diagnosis).lower()).replace(r"\ ", r"\s+")
+    patterns = (
+        rf"\bdiagnosed(?:\s+(?:the\s+)?patient)?\s+(?:with|as)\s+{expression}\b",
+        rf"\bdiagnosis\s+(?:of|:)\s+{expression}\b",
+        rf"\bconfirmed\s+(?:diagnosis\s+(?:of|:)\s*|as\s+){expression}\b",
+    )
+    normalized = clean_text(transcript).lower()
+    for pattern in patterns:
+        for match in re.finditer(pattern, normalized):
+            if match_is_negated(normalized, match) or re.search(
+                r"\b(?:possible|possibly|suspected|maybe|excluded)\b",
+                normalized[max(0, match.start() - 40):match.start()],
+            ):
+                continue
+            return True
+    return False
+
+
 def extract_medical(transcript: str, existing: dict) -> dict:
     text = clean_text(transcript)
     low = text.lower()
     extracted = {}
 
     age_match = re.search(r"(\d{1,3})[- ]year[- ]old", low)
-    if age_match:
+    if age_match and not match_is_negated(low, age_match):
         extracted["age"] = int(age_match.group(1))
     age_simple = re.search(r"\bage\s+is\s+(\d{1,3})", low)
-    if age_simple:
+    if age_simple and not match_is_negated(low, age_simple):
         extracted["age"] = int(age_simple.group(1))
 
-    if re.search(r"\bmale\b", low):
+    if explicitly_reported(low, "male"):
         extracted["gender"] = "Male"
-    elif re.search(r"\bfemale\b", low):
+    elif explicitly_reported(low, "female"):
         extracted["gender"] = "Female"
 
-    bp_match = re.search(
-        r"(?:blood pressure|bp|pressure)\s*(?:(?:is|was|at|to|has\s+dropped\s+to|dropped\s+to)\s*)?([0-9]{2,3})\s*(?:/|over|by|\s+over\s+)\s*([0-9]{2,3})",
-        low,
+    bp_pattern = re.compile(
+        r"(?:blood pressure|bp|pressure)\s*(?:(?:is|was|at|to|has\s+dropped\s+to|dropped\s+to)\s*)?(?:[\s,.;:-]+(?:it\s+is|now(?:\s+is)?|currently(?:\s+is)?|reading\s+is)\s*)?([0-9]{2,3})\s*(?:/|over|by|\s+over\s+)\s*([0-9]{2,3})",
+    )
+    bp_match = next(
+        (
+            match for match in bp_pattern.finditer(low)
+            if not match_is_negated(low, match)
+        ),
+        None,
     )
     if bp_match:
         extracted["bp"] = f"{bp_match.group(1)}/{bp_match.group(2)}"
@@ -291,13 +346,13 @@ def extract_medical(transcript: str, existing: dict) -> dict:
     if rr_match:
         extracted["respiratory_rate"] = int(rr_match.group(1))
 
-    if re.search(r"road accident|car accident|collision|rta", low):
+    if any(explicitly_reported(low, term) for term in ("road accident", "car accident", "collision", "rta")):
         extracted["incident_type"] = "Road accident"
-    elif re.search(r"cardiac|heart attack", low):
+    elif any(explicitly_reported(low, term) for term in ("cardiac emergency", "heart attack")):
         extracted["incident_type"] = "Cardiac emergency"
-    elif re.search(r"stroke", low):
+    elif explicitly_reported(low, "stroke"):
         extracted["incident_type"] = "Stroke"
-    elif re.search(r"fever|respiratory distress|pediatric", low):
+    elif any(explicitly_reported(low, term) for term in ("fever", "respiratory distress", "pediatric emergency")):
         extracted["incident_type"] = "Pediatric emergency"
 
     for phrase, field in (
@@ -311,7 +366,7 @@ def extract_medical(transcript: str, existing: dict) -> dict:
         ("fever", "fever"),
         ("respiratory distress", "respiratory distress"),
     ):
-        if phrase in low:
+        if explicitly_reported(low, phrase):
             extracted.setdefault("conditions", [])
             if field not in extracted["conditions"]:
                 extracted["conditions"].append(field)
@@ -322,15 +377,22 @@ def extract_medical(transcript: str, existing: dict) -> dict:
         if len(candidate) < 45 and not re.search(r"\b(bp|patient|oxygen|pulse)\b", candidate):
             extracted["incident_location"] = candidate
 
-    if re.search(r"\boxygen administered\b|\boxygen given\b|\bstarted oxygen\b|\bo2 administered\b", low):
+    if any(explicitly_reported(low, phrase) for phrase in (
+        "oxygen administered", "oxygen given", "started oxygen", "o2 administered",
+    )):
         extracted.setdefault("procedures", []).append("oxygen administration")
-    if re.search(r"bleeding control|control(?:ling)? the bleeding|pressure dressing", low):
+    if any(explicitly_reported(low, phrase) for phrase in (
+        "bleeding control", "control the bleeding", "controlling the bleeding",
+        "controlled the bleeding", "pressure dressing",
+    )):
         extracted.setdefault("procedures", []).append("bleeding control")
-    if re.search(r"airway management|intubated|suction", low):
+    if any(explicitly_reported(low, phrase) for phrase in (
+        "airway management", "intubated", "suction", "suctioned",
+    )):
         extracted.setdefault("procedures", []).append("airway management")
 
     med_match = re.search(r"(?:medication|drug|given|administered)\s+([a-zA-Z][a-zA-Z0-9 -]{1,25})(?:\s+(\d+(?:\.\d+)?\s*(?:mg|mcg|ml|units))\b)?", low)
-    if med_match:
+    if med_match and not match_is_negated(low, med_match):
         name = med_match.group(1).strip()
         if name not in ("oxygen", "oxygen", "the patient"):
             medication = {"name": name.title(), "dosage": med_match.group(2) or None}
@@ -346,14 +408,14 @@ def extract_medical(transcript: str, existing: dict) -> dict:
             "chest pain", "chest discomfort", "breathlessness",
             "shortness of breath", "fever", "respiratory distress",
         )
-        if item in low
+        if explicitly_reported(low, item)
     ]
     injuries = [
         item for item in (
             "neck injury", "head injury", "active bleeding",
             "severe bleeding", "fracture",
         )
-        if item in low
+        if explicitly_reported(low, item)
     ]
     extracted["reported_symptoms"] = symptoms
     extracted["reported_injuries"] = injuries
@@ -371,7 +433,9 @@ def derive_clinical_categories(transcript: str, symptoms: list[str], injuries: l
     categories = []
     if "chest pain" in symptoms or "chest discomfort" in symptoms:
         categories.append("Cardiac symptoms reported")
-    if injuries or any(term in low for term in ("road accident", "rta", "collision")):
+    if injuries or any(
+        explicitly_reported(low, term) for term in ("road accident", "rta", "collision")
+    ):
         categories.append("Trauma reported")
     if "respiratory distress" in symptoms or "shortness of breath" in symptoms or "breathlessness" in symptoms:
         categories.append("Respiratory symptoms reported")
@@ -382,7 +446,8 @@ def derive_clinical_categories(transcript: str, symptoms: list[str], injuries: l
 
 def extract_explicit_suspicions(transcript: str) -> list[str]:
     return [clean_text(match) for match in re.findall(
-        r"(?:possible|suspected|maybe)\s+([A-Za-z][A-Za-z -]{2,40})",
+        r"(?:possible|suspected|maybe)\s+([A-Za-z][A-Za-z -]{1,39}?)"
+        r"(?=\s+(?:is|was|were|has|have|had|reported|not|but|however|and)\b|[,.!?;]|$)",
         transcript,
         flags=re.IGNORECASE,
     )]
@@ -390,11 +455,16 @@ def extract_explicit_suspicions(transcript: str) -> list[str]:
 
 def extract_explicit_diagnoses(transcript: str) -> list[str]:
     matches = re.findall(
-        r"(?:diagnosed with|diagnosis of|confirmed diagnosis of)\s+([A-Za-z][A-Za-z -]{2,40})",
+        r"(?:diagnosed(?:\s+(?:the\s+)?patient)?\s+(?:with|as)|diagnosis of|confirmed diagnosis of)\s+([A-Za-z][A-Za-z -]{2,40})",
         transcript,
         flags=re.IGNORECASE,
     )
-    return [clean_text(match).rstrip(".,") for match in matches]
+    return [
+        diagnosis for diagnosis in (
+            clean_text(match).rstrip(".,") for match in matches
+        )
+        if explicitly_confirmed_diagnosis(transcript, diagnosis)
+    ]
 
 
 GEMINI_RESPONSE_SCHEMA = {
@@ -536,14 +606,16 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
     }
     data.reported_symptoms = [
         item for item in data.reported_symptoms
-        if item.lower() in low or any(
-            term in low for term in symptom_terms.get(item.lower(), ())
+        if any(
+            explicitly_reported(low, term)
+            for term in (item.lower(), *symptom_terms.get(item.lower(), ()))
         )
     ]
     data.reported_injuries = [
         item for item in data.reported_injuries
-        if item.lower() in low or any(
-            term in low for term in injury_terms.get(item.lower(), ())
+        if any(
+            explicitly_reported(low, term)
+            for term in (item.lower(), *injury_terms.get(item.lower(), ()))
         )
     ]
     demographics = data.patient_demographics
@@ -595,31 +667,40 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
 
     data.suspected_conditions = [
         item for item in data.suspected_conditions
-        if item.lower() in low and re.search(r"\b(possible|suspected|maybe)\b", low)
+        if explicitly_reported(low, item)
+        and re.search(
+            rf"\b(?:possible|suspected|maybe)\b.{{0,40}}\b{re.escape(item.lower())}\b",
+            low,
+        )
     ]
-    if not re.search(r"\b(diagnosed|diagnosis|confirmed diagnosis)\b", low):
-        data.confirmed_diagnoses = []
-    else:
-        data.confirmed_diagnoses = [item for item in data.confirmed_diagnoses if item.lower() in low]
+    data.confirmed_diagnoses = [
+        item for item in data.confirmed_diagnoses
+        if explicitly_confirmed_diagnosis(low, item)
+    ]
 
+    for medication in data.medications_mentioned:
+        if medication.uncertain:
+            uncertain.add(f"medication:{clean_text(medication.name).casefold()}")
     data.medications_mentioned = [
         medication for medication in data.medications_mentioned
-        if medication.name.lower() in low
+        if explicitly_reported(low, medication.name)
         and not medication.uncertain
         and (not medication.dosage or medication.dosage.lower() in low)
     ]
+    procedure_evidence = {
+        "oxygen administration": ("oxygen administered", "oxygen given", "started oxygen", "o2 administered"),
+        "bleeding control": ("bleeding control", "controlled the bleeding", "pressure dressing applied"),
+        "airway management": ("airway management", "intubated", "suctioned", "airway secured"),
+    }
     data.procedures_performed = [
         procedure for procedure in data.procedures_performed
-        if procedure.lower() in low or (
-            "oxygen" in procedure.lower() and "oxygen" in low
-        ) or (
-            "bleeding" in procedure.lower() and "bleeding" in low
-        ) or (
-            "airway" in procedure.lower() and "airway" in low
+        if any(
+            explicitly_reported(low, phrase)
+            for phrase in procedure_evidence.get(procedure.lower(), (procedure.lower(),))
         )
     ]
     data.observations = [
-        item for item in data.observations if item.lower() in low
+        item for item in data.observations if explicitly_reported(low, item)
     ]
     incident = data.incident_details
     if incident.incident_type and incident.incident_type.lower() not in low:
@@ -718,6 +799,10 @@ def new_case(case_id: str, payload: CaseCreate):
             "gender": payload.gender,
             "patient_id": payload.patient_id,
         },
+        "patient_field_updated_at": {
+            "age": now if payload.age is not None else "",
+            "gender": now if payload.gender else "",
+        },
         "incident": {
             "type": payload.incident_type,
             "location": payload.incident_location,
@@ -740,6 +825,8 @@ def new_case(case_id: str, payload: CaseCreate):
         "eta_minutes": payload.estimated_arrival_minutes,
         "status": "Case active",
         "handover_status": "Awaiting acknowledgement",
+        "clarification_requests": [],
+        "handover_review": None,
         "corrections": [],
         "manual_fields": [],
         "created_at": now,
@@ -772,6 +859,231 @@ def event_list(case_id: str):
     return [json.loads(row["data"]) for row in rows]
 
 
+def append_handover_event(case: dict, event_type: str, text: str, details: Optional[dict] = None) -> dict:
+    now = utc_now()
+    event_id = f"EVT-{uuid.uuid4().hex[:16]}"
+    event = {
+        "id": event_id,
+        "case_id": case["id"],
+        "timestamp": now,
+        "source_transcript": text,
+        "source": "hospital" if event_type != "clarification_response" else "paramedic",
+        "event_type": event_type,
+        "transcript_id": event_id,
+        "extracted": {},
+        "verification_status": "confirmed",
+        "requires_verification": [],
+        "original": None,
+        "correction": None,
+        **(details or {}),
+    }
+    case.setdefault("observations", []).append({
+        "timestamp": now,
+        "text": text,
+        "status": "confirmed",
+    })
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO events(id,case_id,data,created_at) VALUES(?,?,?,?)",
+            (event_id, case["id"], json.dumps(event), now),
+        )
+    return event
+
+
+def handover_review(case: dict, events: list[dict]) -> dict:
+    findings: list[dict] = []
+    seen_required_fields = set()
+
+    def evidence_for(field: str, medication_name: Optional[str] = None) -> list[dict]:
+        for event in reversed(events):
+            extracted = event.get("extracted", {})
+            transcript = event.get("source_transcript", "")
+            if field in extracted or any(
+                item.get("field") == field for item in event.get("requires_verification", [])
+            ) or (medication_name and medication_name.casefold() in transcript.casefold()):
+                return [{
+                    "timestamp": event.get("timestamp"),
+                    "transcript": transcript,
+                    "value": extracted.get(field),
+                }]
+        return []
+
+    def add_finding(
+        field: str,
+        title: str,
+        detail: str,
+        required: bool,
+        evidence: Optional[list[dict]] = None,
+    ):
+        if required and field in seen_required_fields:
+            return
+        if required:
+            seen_required_fields.add(field)
+        findings.append({
+            "field": field,
+            "title": title,
+            "detail": detail,
+            "required": required,
+            "evidence": evidence or [],
+        })
+
+    vital_labels = {
+        "bp": "Blood pressure",
+        "pulse": "Pulse",
+        "spo2": "SpO₂",
+        "respiratory_rate": "Respiratory rate",
+    }
+    for field, label in vital_labels.items():
+        vital = case.get("vitals", {}).get(field)
+        if vital and vital.get("status") == "pending":
+            add_finding(
+                field,
+                f"{label} needs confirmation",
+                f"Latest recorded value is {vital.get('value')}. Confirm it with the ambulance before accepting the handover.",
+                True,
+                evidence_for(field),
+            )
+        current_value = vital.get("value") if vital else None
+        latest_event = next(
+            (event for event in reversed(events) if field in event.get("extracted", {})),
+            None,
+        )
+        if (
+            latest_event
+            and current_value is not None
+            and latest_event["extracted"][field] != current_value
+            and latest_event.get("timestamp", "") > (vital or {}).get("updated_at", "")
+        ):
+            add_finding(
+                field,
+                f"{label} differs between transcript and report",
+                f"The latest transcript records {latest_event['extracted'][field]}, while the current report shows {current_value}. Clarify which value should be current.",
+                True,
+                evidence_for(field),
+            )
+
+    demographics = case.get("patient", {})
+    for field in ("age", "gender"):
+        latest_event = next(
+            (event for event in reversed(events) if field in event.get("extracted", {})),
+            None,
+        )
+        field_updated_at = case.get("patient_field_updated_at", {}).get(field, "")
+        if (
+            latest_event
+            and demographics.get(field) != latest_event["extracted"][field]
+            and latest_event.get("timestamp", "") > field_updated_at
+        ):
+            add_finding(
+                field,
+                f"Patient {field} differs between transcript and report",
+                f"The latest transcript records {latest_event['extracted'][field]}, while the patient report shows {demographics.get(field, 'Not provided')}. Clarify the correct information.",
+                True,
+                evidence_for(field),
+            )
+
+    for field, label in (("age", "Patient age"), ("patient_id", "Patient identity")):
+        value = case.get("patient", {}).get(field)
+        if value in (None, ""):
+            add_finding(
+                field,
+                f"{label} not provided",
+                "This information is missing. It is optional and does not block acknowledgement.",
+                False,
+            )
+
+    history = case.get("vital_history", [])
+    for field, label in vital_labels.items():
+        readings = [item for item in history if field in item]
+        if len(readings) >= 2 and readings[-2][field] != readings[-1][field]:
+            add_finding(
+                f"trend:{field}",
+                f"{label} changed over time",
+                f"Earlier: {readings[-2][field]}; latest: {readings[-1][field]}. This is shown as a chronological change, not a contradiction.",
+                False,
+                [
+                    {"timestamp": readings[-2].get("timestamp"), "value": readings[-2][field]},
+                    {"timestamp": readings[-1].get("timestamp"), "value": readings[-1][field]},
+                ],
+            )
+
+    medication_groups: dict[str, list[dict]] = {}
+    for medication in case.get("medications", []):
+        name = clean_text(medication.get("name", ""))
+        if name:
+            medication_groups.setdefault(name.casefold(), []).append(medication)
+    resolved_clarifications = {
+        item.get("field", "").casefold()
+        for item in case.get("clarification_requests", [])
+        if item.get("status") == "resolved"
+    }
+    for normalized_name, medications in medication_groups.items():
+        name = medications[0].get("name", normalized_name)
+        dosages = {
+            clean_text(item["dosage"]).casefold()
+            for item in medications
+            if item.get("dosage")
+        }
+        missing_dose = any(not item.get("dosage") for item in medications)
+        field = f"medication:{normalized_name}"
+        if len(dosages) > 1 and field.casefold() not in resolved_clarifications:
+            add_finding(
+                field,
+                f"Conflicting doses recorded for {name}",
+                f"Recorded doses: {', '.join(sorted(dosages))}. Clarify which information is correct.",
+                True,
+                evidence_for(field, name),
+            )
+        elif missing_dose and f"medication-dose:{normalized_name}" not in resolved_clarifications:
+            dose_field = f"medication-dose:{normalized_name}"
+            add_finding(
+                dose_field,
+                f"Dose not recorded for {name}",
+                "The medication was mentioned without a clearly captured dose. Request clarification if needed for this handover.",
+                True,
+                evidence_for(dose_field, name),
+            )
+
+    for field in case.get("uncertain_fields", []):
+        if field in vital_labels and case.get("vitals", {}).get(field):
+            continue
+        label = vital_labels.get(field, field.replace("_", " ").capitalize())
+        add_finding(
+            field,
+            f"{label} is uncertain",
+            "The extracted information was unclear and has not been treated as confirmed.",
+            True,
+            evidence_for(field),
+        )
+
+    for request in case.get("clarification_requests", []):
+        if request.get("status") in ("requested", "response_received"):
+            response = next(
+                (event for event in events if event.get("id") == request.get("response_event_id")),
+                None,
+            )
+            evidence = []
+            if response:
+                evidence.append({
+                    "timestamp": response.get("timestamp"),
+                    "transcript": response.get("source_transcript"),
+                    "value": response.get("extracted", {}).get(request.get("field")),
+                })
+            add_finding(
+                request.get("field", "clarification"),
+                f"Clarification {request.get('status').replace('_', ' ')}: {request.get('field')}",
+                request.get("reason", "A requested clarification is not yet resolved."),
+                True,
+                evidence,
+            )
+
+    return {
+        "findings": findings,
+        "required_issues": [item for item in findings if item["required"]],
+        "can_acknowledge": not any(item["required"] for item in findings),
+    }
+
+
 def validated_vital_value(field: str, value: str) -> int | str:
     if field == "bp":
         match = re.fullmatch(r"\s*(\d{2,3})\s*/\s*(\d{2,3})\s*", value)
@@ -797,7 +1109,7 @@ def health():
     configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
     return {
         "status": "ok",
-        "speech_mode": "browser-or-desktop-dictation",
+        "speech_mode": "wispr-flow-desktop-dictation",
         "medical_engine": "gemini" if configured else "local_fallback",
         "gemini_configured": configured,
         "gemini_model": os.getenv("GEMINI_MODEL", "gemini-2.5-flash") if configured else None,
@@ -840,6 +1152,9 @@ async def create_case(payload: CaseCreate):
 @app.post("/api/cases/{case_id}/close")
 async def close_case(case_id: str):
     case = load_case(case_id)
+    if case.get("closed_at"):
+        raise HTTPException(409, "Case is already closed.")
+    case["status_before_close"] = case.get("status", "Case active")
     case["status"] = "Handover complete"
     case["closed_at"] = utc_now()
     with db() as conn:
@@ -848,6 +1163,48 @@ async def close_case(case_id: str):
     result = dict(case)
     result["events"] = event_list(case_id)
     await manager.broadcast({"type": "case_closed", "case": result})
+    return result
+
+
+@app.post("/api/cases/{case_id}/reopen")
+async def reopen_case(case_id: str):
+    case = load_case(case_id)
+    if not case.get("closed_at"):
+        raise HTTPException(409, "Case is already active.")
+
+    ambulance_id = str(case["ambulance_id"]).strip().upper()
+    case.pop("closed_at", None)
+    case["status"] = case.pop("status_before_close", "Case active")
+    case["updated_at"] = utc_now()
+    try:
+        with db() as conn:
+            assignment = conn.execute(
+                "SELECT case_id FROM ambulance_assignments WHERE ambulance_id=?",
+                (ambulance_id,),
+            ).fetchone()
+            if assignment and assignment["case_id"] != case_id:
+                raise HTTPException(
+                    409,
+                    f"Ambulance {ambulance_id} is already assigned to another active case.",
+                )
+            if not assignment:
+                conn.execute(
+                    "INSERT INTO ambulance_assignments(ambulance_id,case_id,assigned_at) VALUES(?,?,?)",
+                    (ambulance_id, case_id, case["updated_at"]),
+                )
+            conn.execute(
+                "UPDATE cases SET data=?,updated_at=? WHERE id=?",
+                (json.dumps(case), case["updated_at"], case_id),
+            )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            409,
+            f"Ambulance {ambulance_id} is already assigned to another active case.",
+        ) from exc
+
+    result = dict(case)
+    result["events"] = event_list(case_id)
+    await manager.broadcast({"type": "case_reopened", "case": result})
     return result
 
 
@@ -995,6 +1352,15 @@ def get_case(case_id: str):
 
 @app.post("/api/cases/{case_id}/transcript")
 async def add_transcript(case_id: str, payload: TranscriptInput):
+    lock = transcript_locks.get(case_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        transcript_locks[case_id] = lock
+    async with lock:
+        return await _add_transcript_locked(case_id, payload)
+
+
+async def _add_transcript_locked(case_id: str, payload: TranscriptInput):
     case = load_case(case_id)
     if case.get("closed_at"):
         raise HTTPException(409, "Cannot add transcript to a closed case.")
@@ -1008,9 +1374,21 @@ async def add_transcript(case_id: str, payload: TranscriptInput):
     case.setdefault("patient", {})
     case.setdefault("incident", {})
     case.setdefault("vitals", {})
+    case.setdefault("clarification_requests", [])
     normalized = clean_text(payload.transcript)
     if not normalized:
         raise HTTPException(400, "Transcript cannot be empty")
+
+    clarification = None
+    if payload.clarification_request_id:
+        clarification = next(
+            (item for item in case["clarification_requests"] if item.get("id") == payload.clarification_request_id),
+            None,
+        )
+        if clarification is None:
+            raise HTTPException(404, "Clarification request not found for this patient case.")
+        if clarification.get("status") not in ("requested", "response_received"):
+            raise HTTPException(409, "This clarification is already resolved.")
 
     transcript_id = payload.transcript_id
     if not transcript_id:
@@ -1036,6 +1414,7 @@ async def add_transcript(case_id: str, payload: TranscriptInput):
         "timestamp": now,
         "source_transcript": payload.transcript,
         "source": payload.source,
+        "event_type": "clarification_response" if clarification else "transcript",
         "language": payload.language,
         "transcript_id": transcript_id,
         "case_id": case_id,
@@ -1046,6 +1425,7 @@ async def add_transcript(case_id: str, payload: TranscriptInput):
         "requires_verification": [],
         "original": json.loads(json.dumps(fields)),
         "correction": None,
+        "clarification_request_id": clarification.get("id") if clarification else None,
     }
 
     critical = []
@@ -1067,10 +1447,13 @@ async def add_transcript(case_id: str, payload: TranscriptInput):
             })
             event["verification_status"] = "pending_verification"
 
+    case.setdefault("patient_field_updated_at", {})
     if "age" in fields and "age" not in case["manual_fields"]:
         case["patient"]["age"] = fields["age"]
+        case["patient_field_updated_at"]["age"] = now
     if "gender" in fields and "gender" not in case["manual_fields"]:
         case["patient"]["gender"] = fields["gender"]
+        case["patient_field_updated_at"]["gender"] = now
     if "incident_type" in fields:
         case["incident"]["type"] = fields["incident_type"]
     if "incident_location" in fields:
@@ -1092,12 +1475,33 @@ async def add_transcript(case_id: str, payload: TranscriptInput):
             if item not in case[key]:
                 case[key].append(item)
     case["clinical_categories"] = derive_clinical_categories(
-        " ".join(case["reported_symptoms"] + case["reported_injuries"]),
+        " ".join(
+            case["reported_symptoms"]
+            + case["reported_injuries"]
+            + [case.get("incident", {}).get("type") or ""]
+        ),
         case["reported_symptoms"],
         case["reported_injuries"],
     )
+    current_uncertainties = set(fields.get("uncertain_fields", []))
+    newly_reported = set(fields)
+    resolved_uncertainties = {
+        field for field in case["uncertain_fields"]
+        if field in newly_reported and field not in current_uncertainties
+    }
+    for field in case["uncertain_fields"]:
+        if not field.startswith("medication:") or field in current_uncertainties:
+            continue
+        medication_name = field.split(":", 1)[1]
+        if any(
+            clean_text(item.get("name", "")).casefold() == medication_name
+            and item.get("dosage")
+            for item in fields.get("medications", [])
+        ):
+            resolved_uncertainties.add(field)
     case["uncertain_fields"] = list(dict.fromkeys(
-        case["uncertain_fields"] + fields.get("uncertain_fields", [])
+        [field for field in case["uncertain_fields"] if field not in resolved_uncertainties]
+        + fields.get("uncertain_fields", [])
     ))
     case["changes_detected"] = list(dict.fromkeys(
         case["changes_detected"] + fields.get("changes_detected", [])
@@ -1121,6 +1525,20 @@ async def add_transcript(case_id: str, payload: TranscriptInput):
                 case["vitals"][key] = {"value": fields[key], "status": status, "updated_at": now}
     if vital_snapshot:
         case["vital_history"].append({"timestamp": now, **vital_snapshot})
+
+    if clarification:
+        clarification["status"] = "response_received"
+        clarification["responded_at"] = now
+        clarification["response_event_id"] = event_id
+        previous_response = clarification.get("response_transcript", "")
+        clarification["response_transcript"] = (
+            f"{previous_response}\n{payload.transcript}" if previous_response else payload.transcript
+        )
+        case["handover_status"] = "Clarification response received"
+    elif case.get("handover_status") not in ("Awaiting acknowledgement", "Clarification requested"):
+        case["handover_status"] = "Awaiting review"
+        case.pop("acknowledged_at", None)
+    case["handover_review"] = None
 
     case["observations"].append({
         "timestamp": now,
@@ -1151,6 +1569,10 @@ async def verify_event(case_id: str, payload: VerificationInput):
     case.setdefault("manual_fields", [])
     case.setdefault("corrections", [])
     case.setdefault("observations", [])
+    case["handover_review"] = None
+    if case.get("handover_status") not in ("Awaiting acknowledgement", "Clarification requested"):
+        case["handover_status"] = "Awaiting review"
+        case.pop("acknowledged_at", None)
     events = event_list(case_id)
     target = next((event for event in events if event["id"] == payload.event_id), None)
     if not target:
@@ -1235,6 +1657,10 @@ async def add_correction(case_id: str, payload: CorrectionInput):
     case.setdefault("vitals", {})
     case.setdefault("vital_history", [])
     case.setdefault("observations", [])
+    case["handover_review"] = None
+    if case.get("handover_status") not in ("Awaiting acknowledgement", "Clarification requested"):
+        case["handover_status"] = "Awaiting review"
+        case.pop("acknowledged_at", None)
     now = utc_now()
     correction = {
         "field": payload.field,
@@ -1271,6 +1697,8 @@ async def add_correction(case_id: str, payload: CorrectionInput):
             correction["value"] = patient_id or None
         else:
             case["patient"][key] = payload.value
+        if key in ("age", "gender"):
+            case.setdefault("patient_field_updated_at", {})[key] = now
         if key not in case["manual_fields"]:
             case["manual_fields"].append(key)
     vital_key = {
@@ -1284,6 +1712,9 @@ async def add_correction(case_id: str, payload: CorrectionInput):
         correction["value"] = normalized_value
         case["vitals"][vital_key] = {"value": normalized_value, "status": "corrected", "updated_at": now}
         case["vital_history"].append({"timestamp": now, vital_key: normalized_value})
+        case["uncertain_fields"] = [
+            item for item in case.get("uncertain_fields", []) if item != vital_key
+        ]
         if vital_key not in case["manual_fields"]:
             case["manual_fields"].append(vital_key)
     elif field_key not in ("age", "gender", "patient id"):
@@ -1321,16 +1752,206 @@ async def add_correction(case_id: str, payload: CorrectionInput):
     return result
 
 
+def store_handover_review(case: dict, events: list[dict], audit: bool) -> dict:
+    current_events = events
+    if audit:
+        append_handover_event(case, "handover_review", "Hospital staff reviewed the current patient handover.")
+        current_events = event_list(case["id"])
+    review = handover_review(case, current_events)
+    case["handover_review"] = {
+        "reviewed_at": utc_now(),
+        "reviewed_event_ids": [event["id"] for event in current_events],
+        "findings": review["findings"],
+    }
+    case["handover_status"] = (
+        "Review required" if review["required_issues"] else "Ready for acknowledgement"
+    )
+    save_case(case)
+    review["reviewed_at"] = case["handover_review"]["reviewed_at"]
+    review["reviewed_event_ids"] = case["handover_review"]["reviewed_event_ids"]
+    return review
+
+
+@app.post("/api/cases/{case_id}/handover-review")
+async def review_case(case_id: str):
+    case = load_case(case_id)
+    if case.get("closed_at"):
+        raise HTTPException(409, "Cannot review a closed case.")
+    review = store_handover_review(case, event_list(case_id), audit=True)
+    result = dict(case)
+    result["events"] = event_list(case_id)
+    await manager.broadcast({"type": "handover_reviewed", "case": result})
+    return {"case": result, "review": review}
+
+
+@app.post("/api/cases/{case_id}/clarifications")
+async def request_clarification(case_id: str, payload: ClarificationInput):
+    case = load_case(case_id)
+    if case.get("closed_at"):
+        raise HTTPException(409, "Cannot request clarification on a closed case.")
+    case.setdefault("clarification_requests", [])
+    findings = handover_review(case, event_list(case_id))
+    matching_issue = next(
+        (
+            issue for issue in findings["required_issues"]
+            if issue["field"].casefold() == payload.field.strip().casefold()
+        ),
+        None,
+    )
+    if matching_issue is None:
+        raise HTTPException(409, "Clarification requests must target an unresolved required review issue.")
+    if any(
+        item.get("field", "").casefold() == matching_issue["field"].casefold()
+        and item.get("status") in ("requested", "response_received")
+        for item in case["clarification_requests"]
+    ):
+        raise HTTPException(409, "A clarification request for this field is already open.")
+    now = utc_now()
+    request_id = f"CLR-{uuid.uuid4().hex[:12].upper()}"
+    clarification = {
+        "id": request_id,
+        "field": matching_issue["field"],
+        "reason": clean_text(payload.reason),
+        "status": "requested",
+        "requested_at": now,
+        "responded_at": None,
+        "response_event_id": None,
+        "resolved_at": None,
+    }
+    case["clarification_requests"].append(clarification)
+    append_handover_event(
+        case,
+        "clarification_request",
+        f"Hospital requested clarification for {clarification['field']}: {clarification['reason']}",
+        {"clarification_request_id": request_id, "field": clarification["field"]},
+    )
+    case["handover_review"] = None
+    case["handover_status"] = "Clarification requested"
+    save_case(case)
+    result = dict(case)
+    result["events"] = event_list(case_id)
+    await manager.broadcast({"type": "clarification_requested", "case": result})
+    return {"case": result, "clarification": clarification}
+
+
+@app.post("/api/cases/{case_id}/clarifications/{request_id}/resolve")
+async def resolve_clarification(case_id: str, request_id: str):
+    case = load_case(case_id)
+    case.setdefault("clarification_requests", [])
+    clarification = next(
+        (item for item in case["clarification_requests"] if item.get("id") == request_id),
+        None,
+    )
+    if clarification is None:
+        raise HTTPException(404, "Clarification request not found for this patient case.")
+    if clarification.get("status") != "response_received":
+        raise HTTPException(409, "The paramedic must submit a response before this clarification can be resolved.")
+    events = event_list(case_id)
+    response_event = next(
+        (event for event in events if event["id"] == clarification.get("response_event_id")),
+        None,
+    )
+    if response_event is None:
+        raise HTTPException(409, "The clarification response event is missing.")
+
+    field = clarification["field"]
+    event_value = response_event.get("extracted", {}).get(field)
+    if field in ("bp", "spo2", "pulse", "respiratory_rate"):
+        current_vital = case.get("vitals", {}).get(field)
+        if event_value is None or not current_vital or current_vital.get("value") != event_value:
+            raise HTTPException(
+                409,
+                f"The response did not contain a validated {field} value matching the current report. Request a clearer repeat through the transcript field.",
+            )
+    if field in ("bp", "spo2", "pulse", "respiratory_rate") and event_value is not None:
+        case.setdefault("vitals", {})
+        current_vital = case["vitals"].get(field)
+        if current_vital and current_vital.get("value") == event_value:
+            current_vital["status"] = "confirmed"
+            for event in events:
+                is_latest_response = event["id"] == response_event["id"]
+                changed = False
+                for requirement in event.get("requires_verification", []):
+                    if requirement.get("field") != field or requirement.get("status") != "pending":
+                        continue
+                    if is_latest_response:
+                        requirement["status"] = "confirmed"
+                    elif event.get("timestamp", "") < response_event.get("timestamp", ""):
+                        requirement["status"] = "superseded"
+                    changed = True
+                if changed:
+                    statuses = [item.get("status") for item in event.get("requires_verification", [])]
+                    event["verification_status"] = (
+                        "pending_verification"
+                        if any(status in ("pending", "uncertain") for status in statuses)
+                        else "superseded"
+                        if any(status == "superseded" for status in statuses)
+                        else "confirmed"
+                    )
+                    with db() as conn:
+                        conn.execute(
+                            "UPDATE events SET data=? WHERE id=? AND case_id=?",
+                            (json.dumps(event), event["id"], case_id),
+                        )
+                    for observation in case.get("observations", []):
+                        if observation.get("timestamp") == event.get("timestamp"):
+                            observation["status"] = event["verification_status"]
+            case["uncertain_fields"] = [
+                item for item in case.get("uncertain_fields", []) if item != field
+            ]
+
+    clarification["status"] = "resolved"
+    clarification["resolved_at"] = utc_now()
+    clarification["resolved_by"] = "hospital"
+    append_handover_event(
+        case,
+        "clarification_resolved",
+        f"Hospital reviewed and resolved the clarification for {field}.",
+        {"clarification_request_id": request_id, "field": field},
+    )
+    case["handover_review"] = None
+    case["handover_status"] = "Awaiting review"
+    save_case(case)
+    result = dict(case)
+    result["events"] = event_list(case_id)
+    await manager.broadcast({"type": "clarification_resolved", "case": result})
+    return result
+
+
 @app.post("/api/cases/{case_id}/acknowledge")
 async def acknowledge(case_id: str):
     case = load_case(case_id)
+    if case.get("closed_at"):
+        raise HTTPException(409, "Cannot acknowledge a closed case.")
+    events = event_list(case_id)
+    review_record = case.get("handover_review") or {}
+    reviewed_ids = set(review_record.get("reviewed_event_ids", []))
+    current_ids = {event["id"] for event in events}
+    if not review_record or reviewed_ids != current_ids:
+        review = store_handover_review(case, events, audit=False)
+        result = dict(case)
+        result["events"] = event_list(case_id)
+        await manager.broadcast({"type": "handover_reviewed", "case": result})
+        return {"acknowledged": False, "review_required": True, "case": result, "review": review}
+
+    review = handover_review(case, events)
+    if review["required_issues"]:
+        case["handover_status"] = "Review required"
+        case["handover_review"]["findings"] = review["findings"]
+        save_case(case)
+        result = dict(case)
+        result["events"] = events
+        await manager.broadcast({"type": "handover_reviewed", "case": result})
+        return {"acknowledged": False, "review_required": True, "case": result, "review": review}
+
     case["handover_status"] = "Acknowledged"
     case["acknowledged_at"] = utc_now()
+    append_handover_event(case, "handover_acknowledged", "Hospital acknowledged the reviewed patient handover.")
     save_case(case)
     result = dict(case)
     result["events"] = event_list(case_id)
     await manager.broadcast({"type": "acknowledged", "case": result})
-    return result
+    return {"acknowledged": True, "case": result, "review": review}
 
 
 @app.websocket("/ws")
