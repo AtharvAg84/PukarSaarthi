@@ -37,13 +37,14 @@ type PatientCase = {
   ambulance_location?: { latitude: number; longitude: number; last_location_update: string; estimate_type: string };
   location_status?: string; closed_at?: string; processing_engine: string;
   clarification_requests?: ClarificationRequest[];
+  uncertain_details?: Record<string, string>;
   handover_review?: { reviewed_at: string; reviewed_event_ids: string[]; findings: ReviewFinding[] } | null;
   created_at: string; updated_at: string; pipeline_stage: string;
   events?: EventRow[];
 };
 type EventRow = {
   id: string; timestamp: string; source_transcript: string; verification_status: string; event_type?: string;
-  requires_verification: { field: string; value: string | number; status: string }[];
+  requires_verification: { field: string; value: string | number | null; status: string }[];
   extracted: Record<string, unknown>; correction?: { action: string; value: string; timestamp: string };
 };
 
@@ -512,10 +513,15 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
     if (!selected) return;
     const corrected = correction ? window.prompt(`Correct ${field}`, String(value)) : String(value);
     if (corrected == null) return;
-    await api(`/api/cases/${selected.id}/verify`, { method: "POST", body: JSON.stringify({
-      event_id: eventId, field, confirmed_value: corrected, action: correction ? "correction" : "confirm",
-    }) });
-    await refresh();
+    setActionError("");
+    try {
+      await api(`/api/cases/${selected.id}/verify`, { method: "POST", body: JSON.stringify({
+        event_id: eventId, field, confirmed_value: String(corrected), action: correction ? "correction" : "confirm",
+      }) });
+      await refresh();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not verify this field.");
+    }
   }
 
   return (
@@ -617,6 +623,7 @@ function ReportCard({ c }: { c: PatientCase }) {
       <ReportSection title="Observations" text={c.conditions.length ? c.conditions.join(", ") : "No observations yet"} />
       <ReportSection title="Procedures" text={c.procedures.length ? c.procedures.join(", ") : "None recorded"} />
       <ReportSection title="Medications" text={c.medications.length ? c.medications.map(m => `${m.name}${m.dosage ? ` ${m.dosage}` : ""}`).join(", ") : "None recorded"} />
+      {c.uncertain_details && Object.keys(c.uncertain_details).length > 0 && <ReportSection title="Other verified details" text={Object.entries(c.uncertain_details).map(([field, value]) => `${field.replace(/_/g, " ")}: ${value}`).join("; ")} />}
     </div>
   </section>;
 }
@@ -625,9 +632,9 @@ function ReportSection({ title, text, detail }: { title: string; text: string; d
 }
 
 function VerificationCard({ c, verify }: { c: PatientCase; verify: (eventId: string, field: string, value: string | number, correction?: boolean) => Promise<void> }) {
-  const pending = (c.events || []).flatMap(e => e.requires_verification.map(v => ({ event: e, ...v }))).filter(v => v.status === "pending");
+  const pending = (c.events || []).flatMap(e => e.requires_verification.map(v => ({ event: e, ...v }))).filter(v => v.status === "pending" || v.status === "uncertain");
   if (!pending.length) return null;
-  return <section className="card verification-card"><div className="card-heading"><div><p className="eyebrow">Clinical verification</p><h3>{pending.length} value{pending.length > 1 ? "s" : ""} need confirmation</h3></div><CircleAlert /></div>{pending.map((item) => <div className="verify-row" key={`${item.event.id}-${item.field}`}><div><p>I heard <b>{item.field}</b> as</p><strong>{item.value}</strong></div><div><button className="secondary" onClick={() => verify(item.event.id, item.field, item.value, true)}>Correct</button><button className="confirm" onClick={() => verify(item.event.id, item.field, item.value)}><Check /> Confirm</button></div></div>)}</section>;
+  return <section className="card verification-card"><div className="card-heading"><div><p className="eyebrow">Clinical verification</p><h3>{pending.length} field{pending.length > 1 ? "s" : ""} need confirmation</h3></div><CircleAlert /></div>{pending.map((item) => <div className="verify-row" key={`${item.event.id}-${item.field}`}><div><p>Verify <b>{item.field}</b></p><strong>{item.value ?? "Value unclear — correct before confirming"}</strong><small className="verification-source">Transcript: {item.event.source_transcript}</small></div><div><button className="secondary" onClick={() => verify(item.event.id, item.field, item.value ?? "", true)}>Correct</button><button className="confirm" disabled={item.value == null} onClick={() => verify(item.event.id, item.field, item.value!)}><Check /> Confirm</button></div></div>)}</section>;
 }
 
 function TimelineCard({ c }: { c: PatientCase }) {

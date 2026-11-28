@@ -383,17 +383,88 @@ def test_local_cardio_extraction_is_evidence_derived_and_keeps_context(tmp_path)
     assert result["event"]["source_transcript"].startswith("Patient is a 58-year-old")
 
 
-def test_local_extractor_rejects_out_of_range_vitals(tmp_path):
+def test_local_extractor_keeps_out_of_range_vitals_pending_and_correctable(monkeypatch, tmp_path):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     client = make_client(tmp_path)
     case = client.post("/api/cases", json={"ambulance_id": "AMB-INVALID"}).json()
     result = client.post(
         f"/api/cases/{case['id']}/transcript",
-        json={"transcript": "BP is 999/400 and pulse is 999.", "source": "manual"},
+        json={
+            "transcript": "BP is 500/40, pulse is 999, oxygen saturation 250, respiratory rate 0.",
+            "source": "manual",
+        },
     ).json()
     assert "bp" not in result["case"]["vitals"]
     assert "pulse" not in result["case"]["vitals"]
-    assert "bp" in result["event"]["extracted"]["uncertain_fields"]
-    assert "pulse" in result["event"]["extracted"]["uncertain_fields"]
+    assert result["case"]["vitals"] == {}
+    requirements = {item["field"]: item for item in result["event"]["requires_verification"]}
+    assert {field: requirements[field]["value"] for field in ("bp", "pulse", "spo2", "respiratory_rate")} == {
+        "bp": "500/40", "pulse": 999, "spo2": 250, "respiratory_rate": 0,
+    }
+    assert all(requirements[field]["status"] == "pending" for field in requirements)
+    assert result["event"]["verification_status"] == "pending_verification"
+    assert result["case"]["observations"][-1]["status"] == "pending_verification"
+
+    for field, value in {
+        "bp": "120/80",
+        "pulse": "98",
+        "spo2": "92",
+        "respiratory_rate": "18",
+    }.items():
+        corrected = client.post(
+            f"/api/cases/{case['id']}/verify",
+            json={
+                "event_id": result["event"]["id"],
+                "field": field,
+                "confirmed_value": value,
+                "action": "correction",
+            },
+        )
+        assert corrected.status_code == 200
+    persisted = client.get(f"/api/cases/{case['id']}").json()
+    assert persisted["vitals"]["bp"]["value"] == "120/80"
+    assert persisted["vitals"]["spo2"]["value"] == 92
+    assert persisted["events"][0]["verification_status"] == "confirmed"
+
+
+def test_confirming_an_older_vital_does_not_replace_the_latest_value(tmp_path):
+    client = make_client(tmp_path)
+    case = client.post("/api/cases", json={"ambulance_id": "AMB-HISTORY-VERIFY"}).json()
+    earlier = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={"transcript": "Blood pressure is 90/60.", "source": "manual"},
+    ).json()["event"]
+    latest = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={"transcript": "Blood pressure is now 80/50.", "source": "manual"},
+    ).json()["event"]
+
+    confirmed_earlier = client.post(
+        f"/api/cases/{case['id']}/verify",
+        json={
+            "event_id": earlier["id"],
+            "field": "bp",
+            "confirmed_value": "90/60",
+            "action": "confirm",
+        },
+    )
+    assert confirmed_earlier.status_code == 200
+    assert confirmed_earlier.json()["vitals"]["bp"]["value"] == "80/50"
+    assert confirmed_earlier.json()["events"][1]["requires_verification"][0]["status"] == "pending"
+
+    confirmed_latest = client.post(
+        f"/api/cases/{case['id']}/verify",
+        json={
+            "event_id": latest["id"],
+            "field": "bp",
+            "confirmed_value": "80/50",
+            "action": "confirm",
+        },
+    )
+    assert confirmed_latest.status_code == 200
+    saved = client.get(f"/api/cases/{case['id']}").json()
+    assert saved["vitals"]["bp"]["value"] == "80/50"
+    assert [item["bp"] for item in saved["vital_history"]] == ["90/60", "80/50"]
 
 
 def test_negated_medical_statements_are_not_promoted_to_report_facts():
@@ -725,3 +796,296 @@ def test_gemini_response_is_validated_and_key_stays_in_backend_header(monkeypatc
     ]
     assert fields["confirmed_diagnoses"] == []
     assert structured is not None
+
+
+def test_gemini_full_report_mapping_and_vital_verification(monkeypatch, tmp_path):
+    client = make_client(tmp_path)
+    main = importlib.import_module("app.main")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+    transcript = (
+        "A 58-year-old female road accident patient has chest pain and breathlessness, "
+        "a neck injury, blood pressure 90/40, pulse 120, SpO2 92, and respiratory rate 24. "
+        "Oxygen administered and Aspirin 300 mg given."
+    )
+    extracted = {
+        "patient_demographics": {"age": 58, "gender": "female"},
+        "reported_symptoms": ["chest pain", "breathlessness"],
+        "reported_injuries": ["neck injury"],
+        "clinical_categories": [],
+        "suspected_conditions": [],
+        "confirmed_diagnoses": [],
+        "vitals": {"bp": "90/40", "pulse": 120, "spo2": 92, "respiratory_rate": 24},
+        "medications_mentioned": [{"name": "Aspirin", "dosage": "300 mg", "uncertain": False}],
+        "procedures_performed": ["oxygen administration"],
+        "observations": [],
+        "incident_details": {"incident_type": "Road accident"},
+        "missing_information": [],
+        "uncertain_fields": [],
+        "changes_detected": [],
+    }
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(extracted)}]},
+                }],
+            }).encode()
+
+    monkeypatch.setattr(main, "urlopen", lambda *_args, **_kwargs: FakeResponse())
+    case = client.post("/api/cases", json={"ambulance_id": "AMB-FIELDS-01"}).json()
+    result = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={"transcript": transcript, "source": "wispr"},
+    )
+    assert result.status_code == 200
+    body = result.json()
+    assert body["processing_engine"] == "gemini"
+    assert body["case"]["patient"]["age"] == 58
+    assert body["case"]["patient"]["gender"] == "Female"
+    assert {key: body["case"]["vitals"][key]["value"] for key in ("bp", "pulse", "spo2", "respiratory_rate")} == {
+        "bp": "90/40", "pulse": 120, "spo2": 92, "respiratory_rate": 24,
+    }
+    assert "chest pain" in body["case"]["reported_symptoms"]
+    assert "neck injury" in body["case"]["reported_injuries"]
+    assert "Trauma reported" in body["case"]["clinical_categories"]
+    assert body["case"]["procedures"] == ["oxygen administration"]
+    assert body["case"]["medications"] == [{"name": "Aspirin", "dosage": "300 mg"}]
+    assert body["case"]["incident"]["type"] == "Road accident"
+    assert body["event"]["verification_status"] == "pending_verification"
+    assert body["case"]["observations"][-1]["status"] == "pending_verification"
+
+    for field in ("bp", "pulse", "spo2", "respiratory_rate"):
+        verified = client.post(
+            f"/api/cases/{case['id']}/verify",
+            json={
+                "event_id": body["event"]["id"],
+                "field": field,
+                "confirmed_value": str(body["case"]["vitals"][field]["value"]),
+                "action": "confirm",
+            },
+        )
+        assert verified.status_code == 200
+    saved = client.get(f"/api/cases/{case['id']}").json()
+    assert saved["events"][0]["verification_status"] == "confirmed"
+    assert saved["observations"][-1]["status"] == "confirmed"
+    assert len(saved["vital_history"]) == 1
+
+
+def test_gemini_partial_response_is_supplemented_from_explicit_transcript(monkeypatch, tmp_path):
+    client = make_client(tmp_path)
+    main = importlib.import_module("app.main")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+    transcript = (
+        "A 58-year-old female road accident patient. Accident occurred at 10:15 am "
+        "at location MG Road. Blood pressure is 90/40, pulse 120, SpO2 92, and "
+        "respiratory rate 24. She reports chest pain and a neck injury. Oxygen "
+        "administered and Aspirin 300 mg given. We are 5 minutes away."
+    )
+    partial_response = {
+        "patient_demographics": {"age": 58, "gender": "female"},
+        "reported_symptoms": [],
+        "reported_injuries": [],
+        "clinical_categories": [],
+        "suspected_conditions": [],
+        "confirmed_diagnoses": [],
+        "vitals": {"pulse": 120},
+        "medications_mentioned": [],
+        "procedures_performed": [],
+        "observations": [],
+        "incident_details": {},
+        "missing_information": [],
+        "uncertain_fields": [],
+        "changes_detected": [],
+    }
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(partial_response)}]},
+                }],
+            }).encode()
+
+    monkeypatch.setattr(main, "urlopen", lambda *_args, **_kwargs: FakeResponse())
+    case = client.post("/api/cases", json={"ambulance_id": "AMB-PARTIAL-GEMINI"}).json()
+    result = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={"transcript": transcript, "source": "wispr"},
+    )
+    assert result.status_code == 200
+    body = result.json()
+    assert body["processing_engine"] == "gemini"
+    assert body["case"]["patient"]["age"] == 58
+    assert body["case"]["patient"]["gender"] == "Female"
+    assert {
+        field: body["case"]["vitals"][field]["value"]
+        for field in ("bp", "pulse", "spo2", "respiratory_rate")
+    } == {"bp": "90/40", "pulse": 120, "spo2": 92, "respiratory_rate": 24}
+    assert body["case"]["reported_symptoms"] == ["chest pain"]
+    assert body["case"]["reported_injuries"] == ["neck injury"]
+    assert body["case"]["procedures"] == ["oxygen administration"]
+    assert body["case"]["medications"] == [{"name": "Aspirin", "dosage": "300 mg"}]
+    assert body["case"]["incident"] == {
+        "type": "Road accident",
+        "location": "MG Road",
+        "time": "10:15 am",
+    }
+    assert body["case"]["eta_minutes"] == 5
+    assert body["case"]["estimated_arrival_minutes"] == 5
+    structured = body["event"]["structured_extraction"]
+    assert structured["vitals"] == {
+        "bp": "90/40", "pulse": 120, "spo2": 92, "respiratory_rate": 24,
+    }
+    assert structured["reported_symptoms"] == ["chest pain"]
+    assert structured["reported_injuries"] == ["neck injury"]
+    persisted = client.get(f"/api/cases/{case['id']}").json()
+    assert persisted["events"][0]["extracted"]["bp"] == "90/40"
+    assert persisted["events"][0]["structured_extraction"]["vitals"]["spo2"] == 92
+
+
+def test_gemini_accepts_contextual_upper_lower_blood_pressure(monkeypatch, tmp_path):
+    main = importlib.import_module("app.main")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+    extracted = {
+        "patient_demographics": {},
+        "reported_symptoms": [],
+        "reported_injuries": [],
+        "clinical_categories": [],
+        "suspected_conditions": [],
+        "confirmed_diagnoses": [],
+        "vitals": {"bp": "90/40"},
+        "medications_mentioned": [],
+        "procedures_performed": [],
+        "observations": [],
+        "incident_details": {},
+        "missing_information": [],
+        "uncertain_fields": [],
+        "changes_detected": [],
+    }
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(extracted)}]},
+                }],
+            }).encode()
+
+    monkeypatch.setattr(main, "urlopen", lambda *_args, **_kwargs: FakeResponse())
+    fields, engine, _ = main.extract_with_fallback(
+        "Upper body blood pressure 90 and lower body 40.",
+        {},
+    )
+    assert engine == "gemini"
+    assert fields["bp"] == "90/40"
+    assert "bp" not in fields.get("uncertain_fields", [])
+
+
+def test_implausible_gemini_vitals_are_pending_and_correctable(monkeypatch, tmp_path):
+    client = make_client(tmp_path)
+    main = importlib.import_module("app.main")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+    extracted = {
+        "patient_demographics": {},
+        "reported_symptoms": [],
+        "reported_injuries": [],
+        "clinical_categories": [],
+        "suspected_conditions": [],
+        "confirmed_diagnoses": [],
+        "vitals": {"bp": "500", "spo2": 250},
+        "medications_mentioned": [],
+        "procedures_performed": [],
+        "observations": [],
+        "incident_details": {},
+        "missing_information": [],
+        "uncertain_fields": [],
+        "changes_detected": [],
+    }
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(extracted)}]},
+                }],
+            }).encode()
+
+    monkeypatch.setattr(main, "urlopen", lambda *_args, **_kwargs: FakeResponse())
+    case = client.post("/api/cases", json={"ambulance_id": "AMB-INVALID-GEMINI"}).json()
+    result = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={
+            "transcript": "Blood pressure is 500 and oxygen saturation is 250.",
+            "source": "wispr",
+        },
+    )
+    assert result.status_code == 200
+    body = result.json()
+    assert body["processing_engine"] == "gemini"
+    assert body["case"]["vitals"] == {}
+    requirements = {item["field"]: item for item in body["event"]["requires_verification"]}
+    assert requirements["bp"] == {"field": "bp", "value": "500", "status": "pending"}
+    assert requirements["spo2"] == {"field": "spo2", "value": 250, "status": "pending"}
+    assert body["event"]["verification_status"] == "pending_verification"
+
+    cannot_confirm = client.post(
+        f"/api/cases/{case['id']}/verify",
+        json={
+            "event_id": body["event"]["id"],
+            "field": "spo2",
+            "confirmed_value": "250",
+            "action": "confirm",
+        },
+    )
+    assert cannot_confirm.status_code == 422
+    corrected_bp = client.post(
+        f"/api/cases/{case['id']}/verify",
+        json={
+            "event_id": body["event"]["id"],
+            "field": "bp",
+            "confirmed_value": "120/80",
+            "action": "correction",
+        },
+    )
+    assert corrected_bp.status_code == 200
+    assert corrected_bp.json()["vitals"]["bp"]["value"] == "120/80"
+    corrected = client.post(
+        f"/api/cases/{case['id']}/verify",
+        json={
+            "event_id": body["event"]["id"],
+            "field": "spo2",
+            "confirmed_value": "92",
+            "action": "correction",
+        },
+    )
+    assert corrected.status_code == 200
+    assert corrected.json()["vitals"]["spo2"]["value"] == 92
+    assert corrected.json()["vitals"]["spo2"]["status"] == "corrected"
+    saved = client.get(f"/api/cases/{case['id']}").json()
+    assert saved["vitals"]["bp"]["value"] == "120/80"
+    assert saved["events"][0]["verification_status"] == "confirmed"
