@@ -95,13 +95,13 @@ Open [http://localhost:5173](http://localhost:5173). Vite proxies `/api` and `/w
 1. In **Ambulance**, register an ambulance number and type. Paramedic name and patient ID are optional and can be entered when known.
 2. Open the ambulance case; its transcript field is focused and ready for Wispr Flow.
 3. Speak naturally through Wispr Flow. It inserts recognized text into the focused field; PukarSaarthi does not launch or control Wispr Flow. Completed dictation is processed after a short pause, and **Process now** is available for immediate submission.
-4. Review the transcript and structured report. Critical vital readings are retained in the timeline and marked for confirmation. Manual corrections are recorded without deleting the original event.
+4. Review the transcript and structured report. Paramedic-reported measurements are labeled **Reported**; explicitly pending or conflicting fields are marked **Pending verification**. Manual corrections are recorded without deleting the original event.
 5. In **Hospital**, select the ambulance number and choose **Review handover** before acknowledgement.
 6. If desired, share the ambulance device's location. Allow browser geolocation when prompted; select **Stop location sharing** to end updates.
 
 Every new case receives a unique system-generated Patient ID and Case ID. A supplied or spoken patient identifier is retained separately as an external identifier. Cases and transcripts are scoped by case ID. Normal ambulance registration still prevents accidental duplicate assignments, while a clear demographic conflict in a transcript creates a separate patient case under the same ambulance. If identity signals conflict but do not clearly establish a new patient, the transcript is rejected for clarification without changing either record.
 
-The Live measurements card includes blood type, shown as **Not recorded** until an explicit value is available. Blood pressure readings also populate systolic and diastolic measurements.
+The Live measurements card includes blood pressure (with systolic and diastolic values), pulse, SpO₂, respiratory rate, temperature, blood glucose, and blood type. Blood type remains **Not recorded** until explicitly stated; a value described as awaiting confirmation is displayed as pending rather than confirmed. GCS and other clinical observations remain in the structured handover.
 
 ## Closed-case recovery and demo reset
 
@@ -136,7 +136,7 @@ The application records what was provided; these examples are not simulated inpu
 
 Gemini is the primary medical language-understanding engine when a backend API key is configured. It receives a completed utterance and relevant case context, then returns structured JSON. Pydantic validation and transcript-evidence checks run before report updates; explicitly negated findings and diagnoses are not promoted to report facts. The API key remains in the backend environment and is never sent to the frontend. Missing keys, network failures, timeouts, rate limits, and invalid responses fall back to local extraction. The UI identifies the processing engine used for the case.
 
-The local extractor handles common emergency handover terminology as a fallback and is not a substitute for clinical review. Neither Gemini nor local extraction should be treated as a diagnosis or treatment recommendation. Reported symptoms, reported conditions, observations, suspected conditions, and explicitly stated diagnoses are stored as distinct categories. Procedure and hospital-preparation notes are captured separately, and unknown blood type is never inferred.
+The local extractor handles common emergency handover terminology as a fallback and is not a substitute for clinical review. Neither Gemini nor local extraction should be treated as a diagnosis or treatment recommendation. Reported symptoms, injuries, conditions, observations, suspected conditions, and explicitly stated diagnoses are stored as distinct categories. Interventions preserve performed, ongoing, established, and explicitly not-performed states; medication/fluids preserve qualifications such as “as indicated”; hospital notifications, activations, standby states, and instructions remain separate from completed procedures. Field assessments carry the source transcript, information type, action, and `REPORTED`, `PENDING_VERIFICATION`, `CONFIRMED`, or `CORRECTED` verification state. The API response and SQLite records retain these structured fields alongside the original timeline transcript.
 
 ## Location configuration
 

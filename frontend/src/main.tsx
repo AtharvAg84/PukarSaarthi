@@ -27,14 +27,19 @@ type PatientCase = {
   revision?: number;
   paramedic_name?: string; estimated_distance_km?: number; estimated_arrival_minutes?: number;
   patient: { name?: string; age?: number; gender?: string; patient_id?: string; external_identifier?: string };
-  incident: { type?: string; location?: string; time?: string };
+  incident: { type?: string; mechanism?: string; location?: string; time?: string };
   observations: { timestamp: string; text: string; status: string }[];
-  conditions: string[]; procedures: string[]; medications: { name: string; dosage?: string }[];
+  conditions: string[]; procedures: string[];
+  interventions?: { name: string; status: string; details?: string }[];
+  medications: { name: string; dosage?: string; qualification?: string; status?: string }[];
   reported_symptoms: string[]; reported_injuries: string[]; reported_conditions: string[]; clinical_categories: string[];
   suspected_conditions: string[]; confirmed_diagnoses: string[]; missing_information: string[];
   uncertain_fields: string[];
   vitals: Record<string, Vital>; vital_history: Record<string, string | number>[] & { timestamp: string }[];
   handover_notes: string[];
+  hospital_handover_items?: { note: string; status: string }[];
+  clinical_context?: string[];
+  patient_status?: { value: string; verification_status: string } | null;
   eta_minutes?: number; status: string; handover_status: string; acknowledged_at?: string;
   ambulance_location?: { latitude: number; longitude: number; last_location_update: string; estimate_type: string };
   location_status?: string; closed_at?: string; processing_engine: string;
@@ -47,7 +52,11 @@ type PatientCase = {
 type EventRow = {
   id: string; timestamp: string; source_transcript: string; verification_status: string; event_type?: string;
   requires_verification: { field: string; value: string | number | null; status: string }[];
-  field_assessments?: { field: string; value: string; unit?: string; source_text: string; certainty: string; action: string }[];
+  field_assessments?: {
+    field: string; field_name?: string; value: string; unit?: string; source_text?: string;
+    source_transcript?: string; information_type?: string; verification_status?: string;
+    certainty?: string; action: string;
+  }[];
   extracted: Record<string, unknown>; correction?: { action: string; value: string; timestamp: string };
 };
 
@@ -639,6 +648,8 @@ function VitalsCard({ c, refresh }: { c: PatientCase; refresh?: () => Promise<vo
     { key: "pulse", label: "Pulse", unit: "bpm", editable: true },
     { key: "spo2", label: "SpO₂", unit: "%", editable: true },
     { key: "respiratory_rate", label: "Resp. rate", unit: "/min", editable: true },
+    { key: "temperature", label: "Temperature", unit: "°C", editable: false },
+    { key: "blood_glucose", label: "Blood glucose", unit: "mg/dL", editable: false },
     { key: "blood_type", label: "Blood type", unit: "", editable: false },
   ] as const;
   async function editVital(key: string, label: string, current: string | number | undefined) {
@@ -651,28 +662,61 @@ function VitalsCard({ c, refresh }: { c: PatientCase; refresh?: () => Promise<vo
   }
   return <section className="card vitals-card"><div className="card-heading"><div><p className="eyebrow">Latest vitals</p><h3>Live measurements</h3></div><Activity /></div><div className="vital-grid">{vitals.map(({ key, label, unit, editable }) => {
     const vital = c.vitals[key];
-    const value = vital?.value ?? (key === "blood_type" ? "Not recorded" : "--");
-    const content = <><p>{label}</p><strong>{value} {vital?.value != null && unit && <small>{unit}</small>}</strong><span className={vital?.status === "confirmed" || vital?.status === "corrected" ? "confirmed" : "pending"}>{vital?.status || "Not recorded"}</span></>;
+    const rawValue = vital?.value;
+    const bloodType = key === "blood_type" && rawValue === "O+"
+      ? "O Positive (O+)"
+      : key === "blood_type" && rawValue === "O-"
+        ? "O Negative (O-)"
+        : rawValue;
+    const value = bloodType ?? (key === "blood_type" ? "Not recorded" : "--");
+    const status = vital?.status?.replace(/_/g, " ") || "Not recorded";
+    const content = <><p>{label}</p><strong>{value} {rawValue != null && unit && <small>{unit}</small>}</strong><span className={vital?.status === "confirmed" || vital?.status === "corrected" ? "confirmed" : "pending"}>{status}</span></>;
     return editable
       ? <button type="button" className="vital" key={key} onClick={() => editVital(key, label, vital?.value)} title={`Manually edit ${label}`}>{content}</button>
       : <div className="vital" key={key}>{content}</div>;
   })}</div></section>;
 }
 
+function reportVerification(c: PatientCase, field: string) {
+  const assessments = (c.events || []).flatMap(event => event.field_assessments || [])
+    .filter(item => (item.field_name || item.field) === field);
+  const status = assessments[assessments.length - 1]?.verification_status;
+  return status?.replace(/_/g, " ").toLowerCase()
+    .replace(/\b\w/g, character => character.toUpperCase());
+}
+
 function ReportCard({ c }: { c: PatientCase }) {
+  const interventions = c.interventions?.length
+    ? c.interventions.map(item =>
+      `${item.name}${item.details ? ` (${item.details})` : ""} — ${item.status.replace(/_/g, " ")}`,
+    ).join("; ")
+    : c.procedures.join(", ");
+  const medications = c.medications.length
+    ? c.medications.map(item => [
+      item.name,
+      item.dosage,
+      item.qualification,
+      item.status?.replace(/_/g, " "),
+    ].filter(Boolean).join(" — ")).join("; ")
+    : "None recorded";
+  const handover = c.hospital_handover_items?.length
+    ? c.hospital_handover_items.map(item => `${item.note} (${item.status})`).join("; ")
+    : c.handover_notes?.join("; ") || "None recorded";
   return <section className="card report-card"><div className="card-heading"><div><p className="eyebrow">Structured report</p><h3>Clinical handover</h3></div><ShieldCheck /></div>
     <div className="report-sections">
-      <ReportSection title="Incident" text={c.incident.type || "Not recorded"} detail={c.incident.location || "Location pending"} />
-      <ReportSection title="Clinical category" text={c.clinical_categories?.join(", ") || "Not categorized"} detail="Derived from reported information; not a diagnosis" />
-      <ReportSection title="Reported symptoms" text={c.reported_symptoms?.join(", ") || "None recorded"} />
-      <ReportSection title="Reported injuries" text={c.reported_injuries?.join(", ") || "None recorded"} />
-      <ReportSection title="Reported conditions" text={c.reported_conditions?.join(", ") || "None recorded"} />
-      <ReportSection title="Explicitly stated suspected conditions" text={c.suspected_conditions?.join(", ") || "None reported"} />
-      <ReportSection title="Diagnosis stated in transcript" text={c.confirmed_diagnoses?.join(", ") || "None reported"} detail="Not independently verified by a clinician" />
-      <ReportSection title="Observations" text={c.conditions.length ? c.conditions.join(", ") : "No observations yet"} />
-      <ReportSection title="Procedures" text={c.procedures.length ? c.procedures.join(", ") : "None recorded"} />
-      <ReportSection title="Medications" text={c.medications.length ? c.medications.map(m => `${m.name}${m.dosage ? ` ${m.dosage}` : ""}`).join(", ") : "None recorded"} />
-      <ReportSection title="Hospital handover notes" text={c.handover_notes?.join("; ") || "None recorded"} />
+      {c.patient_status?.value && <div className="patient-status-banner"><span>Patient status · {c.patient_status.verification_status.replace(/_/g, " ")}</span><strong>{c.patient_status.value}</strong></div>}
+      <ReportSection title="Incident" text={[c.incident.type, c.incident.mechanism].filter(Boolean).join(" · ") || "Not recorded"} detail={c.incident.location || "Location pending"} />
+      <ReportSection title="Clinical category" text={c.clinical_categories?.join(", ") || "Not categorized"} detail={reportVerification(c, "clinical_categories") || "Derived from reported information; not a diagnosis"} />
+      {c.clinical_context?.length ? <ReportSection title="Clinical context" text={c.clinical_context.join(", ")} detail={reportVerification(c, "clinical_context")} /> : null}
+      <ReportSection title="Reported symptoms" text={c.reported_symptoms?.join(", ") || "None recorded"} detail={reportVerification(c, "reported_symptoms")} />
+      <ReportSection title="Reported injuries" text={c.reported_injuries?.join(", ") || "None recorded"} detail={reportVerification(c, "reported_injuries")} />
+      <ReportSection title="Reported conditions" text={c.reported_conditions?.join(", ") || "None recorded"} detail={reportVerification(c, "reported_conditions")} />
+      <ReportSection title="Explicitly stated suspected conditions" text={c.suspected_conditions?.join(", ") || "None reported"} detail={reportVerification(c, "suspected_conditions")} />
+      <ReportSection title="Diagnosis stated in transcript" text={c.confirmed_diagnoses?.join(", ") || "None reported"} detail={reportVerification(c, "confirmed_diagnoses") || "Not independently verified by a clinician"} />
+      <ReportSection title="Observations" text={c.conditions.length ? c.conditions.join(", ") : "No observations yet"} detail={reportVerification(c, "observations")} />
+      <ReportSection title="Procedures / interventions" text={interventions || "None recorded"} detail={reportVerification(c, "interventions") || reportVerification(c, "procedures")} />
+      <ReportSection title="Medications / fluids" text={medications} detail={reportVerification(c, "medications")} />
+      <ReportSection title="Hospital handover notes" text={handover} detail={reportVerification(c, "hospital_handover_items") || reportVerification(c, "handover_notes")} />
       {c.uncertain_details && Object.keys(c.uncertain_details).length > 0 && <ReportSection title="Other verified details" text={Object.entries(c.uncertain_details).map(([field, value]) => `${field.replace(/_/g, " ")}: ${value}`).join("; ")} />}
     </div>
   </section>;
@@ -691,7 +735,7 @@ function VerificationCard({ c, verify, isVerifying }: { c: PatientCase; verify: 
 }
 
 function TimelineCard({ c }: { c: PatientCase }) {
-  return <section className="card timeline-card"><div className="card-heading"><div><p className="eyebrow">Chronological record</p><h3>Event timeline</h3></div><Radio /></div><div className="timeline">{c.observations.length ? [...c.observations].reverse().map((observation, i) => <div className="timeline-item" key={`${observation.timestamp}-${i}`}><span /><div><time>{new Date(observation.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time><p>{observation.text}</p><b className={observation.status === "confirmed" || observation.status === "corrected" ? "green-text" : observation.status === "superseded" || observation.status === "ignored" ? "muted-text" : "amber-text"}>{observation.status === "confirmed" ? "Confirmed" : observation.status === "corrected" ? "Corrected after verification" : observation.status === "superseded" ? "Superseded by newer reading" : observation.status === "ignored" ? "No supported field update" : "Pending verification"}</b></div></div>) : <p className="placeholder">No events recorded yet.</p>}</div></section>;
+  return <section className="card timeline-card"><div className="card-heading"><div><p className="eyebrow">Chronological record</p><h3>Event timeline</h3></div><Radio /></div><div className="timeline">{c.observations.length ? [...c.observations].reverse().map((observation, i) => <div className="timeline-item" key={`${observation.timestamp}-${i}`}><span /><div><time>{new Date(observation.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time><p>{observation.text}</p><b className={observation.status === "confirmed" || observation.status === "corrected" ? "green-text" : observation.status === "superseded" || observation.status === "ignored" ? "muted-text" : "amber-text"}>{observation.status === "confirmed" ? "Confirmed" : observation.status === "corrected" ? "Corrected after verification" : observation.status === "reported" ? "Reported" : observation.status === "superseded" ? "Superseded by newer reading" : observation.status === "ignored" ? "No supported field update" : "Pending verification"}</b></div></div>) : <p className="placeholder">No events recorded yet.</p>}</div></section>;
 }
 
 function HandoverReviewPanel({ review, current, requests, loading, error, onRequest, onResolve }: {

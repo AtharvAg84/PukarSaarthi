@@ -48,7 +48,7 @@ def test_create_event_extract_and_history(tmp_path):
     assert vitals.status_code == 200
     assert vitals.json()["case"]["vitals"]["bp"]["value"] == "90/60"
     assert vitals.json()["critical_values"] == []
-    assert vitals.json()["event"]["verification_status"] == "confirmed"
+    assert vitals.json()["event"]["verification_status"] == "reported"
     assert vitals.json()["event"]["requires_verification"] == []
 
     dropped = client.post(
@@ -85,10 +85,10 @@ def test_clear_voice_updates_write_patient_fields_without_verification(monkeypat
     assert body["case"]["reported_symptoms"] == ["headache", "blood in urine"]
     assert body["critical_values"] == []
     assert body["event"]["requires_verification"] == []
-    assert body["event"]["verification_status"] == "confirmed"
-    assert body["case"]["observations"][-1]["status"] == "confirmed"
+    assert body["event"]["verification_status"] == "reported"
+    assert body["case"]["observations"][-1]["status"] == "reported"
     assert all(
-        body["case"]["vitals"][field]["status"] == "confirmed"
+        body["case"]["vitals"][field]["status"] == "reported"
         for field in ("bp", "pulse", "spo2")
     )
 
@@ -1231,14 +1231,17 @@ def test_gemini_full_report_mapping_updates_clear_vitals(monkeypatch, tmp_path):
     assert "neck injury" in body["case"]["reported_injuries"]
     assert "Trauma reported" in body["case"]["clinical_categories"]
     assert body["case"]["procedures"] == ["oxygen administration"]
-    assert body["case"]["medications"] == [{"name": "Aspirin", "dosage": "300 mg"}]
+    assert body["case"]["medications"] == [{
+        "name": "Aspirin", "dosage": "300 mg", "qualification": None,
+        "status": "reported", "verification_status": "REPORTED",
+    }]
     assert body["case"]["incident"]["type"] == "Road accident"
-    assert body["event"]["verification_status"] == "confirmed"
+    assert body["event"]["verification_status"] == "reported"
     assert body["event"]["requires_verification"] == []
-    assert body["case"]["observations"][-1]["status"] == "confirmed"
+    assert body["case"]["observations"][-1]["status"] == "reported"
     saved = client.get(f"/api/cases/{case['id']}").json()
-    assert saved["events"][0]["verification_status"] == "confirmed"
-    assert saved["observations"][-1]["status"] == "confirmed"
+    assert saved["events"][0]["verification_status"] == "reported"
+    assert saved["observations"][-1]["status"] == "reported"
     assert len(saved["vital_history"]) == 1
 
 
@@ -1301,7 +1304,10 @@ def test_gemini_partial_response_is_supplemented_from_explicit_transcript(monkey
     assert body["case"]["reported_symptoms"] == ["chest pain"]
     assert body["case"]["reported_injuries"] == ["neck injury"]
     assert body["case"]["procedures"] == ["oxygen administration"]
-    assert body["case"]["medications"] == [{"name": "Aspirin", "dosage": "300 mg"}]
+    assert body["case"]["medications"] == [{
+        "name": "Aspirin", "dosage": "300 mg", "qualification": None,
+        "status": "reported", "verification_status": "REPORTED",
+    }]
     assert body["case"]["incident"] == {
         "type": "Road accident",
         "location": "MG Road",
@@ -1405,6 +1411,239 @@ def test_medical_handover_example_populates_structured_fields_and_explicit_blood
     assert blood_type["case"]["vitals"]["blood_type"]["value"] == "O-"
     persisted = client.get(f"/api/cases/{case['id']}").json()
     assert persisted["vitals"]["blood_type"]["value"] == "O-"
+
+
+def test_complete_clinical_handover_paragraph_populates_reported_fields_and_pending_blood_type(
+    monkeypatch, tmp_path,
+):
+    client = make_client(tmp_path)
+    main = importlib.import_module("app.main")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+    transcript = (
+        "Inbound with a 35-year-old male patient involved in a road traffic accident following a "
+        "motorcycle collision. Symptoms include severe chest pain, breathing difficulty, and loss "
+        "of consciousness, with suspected rib fractures, left femur fracture, and multiple external "
+        "injuries. Patient is unconscious and critically unstable. Clinical observations include "
+        "laboured breathing, weak pulse, and GCS 8/15. Latest vital signs: BP 90/60 mmHg, pulse "
+        "125 BPM, SpO₂ 88%, respiratory rate 28 breaths/min, temperature 35.8°C, and blood glucose "
+        "110 mg/dL. Blood group: O Positive (O+), pending confirmation. Procedures performed include "
+        "oxygen administration, cervical spine immobilisation, IV access, bleeding control, and "
+        "continuous monitoring. CPR not performed, with 0 defibrillation shocks delivered. "
+        "Medications administered: oxygen therapy and IV normal saline as indicated. ETA: 10 minutes. "
+        "Receiving hospital notified, with Emergency Department and trauma team activated, operating "
+        "room on standby, and surgical team awaiting arrival. Additional instructions: prepare for "
+        "immediate trauma assessment, blood transfusion if required, and urgent imaging. Patient "
+        "status: CRITICAL AND UNSTABLE; clinical details reported, pending hospital verification."
+    )
+    gemini_extraction = {
+        "patient_demographics": {"age": 35, "gender": "male"},
+        "reported_symptoms": [
+            "Severe chest pain", "Breathing difficulty", "Loss of consciousness",
+        ],
+        "reported_injuries": [
+            "Suspected rib fractures", "Left femur fracture", "Multiple external injuries",
+        ],
+        "reported_conditions": [],
+        "clinical_categories": ["Trauma / Emergency"],
+        "clinical_context": [
+            "Suspected chest and skeletal injuries", "Critically unstable patient",
+        ],
+        "suspected_conditions": [
+            "Suspected rib fractures", "Suspected left femur fracture",
+        ],
+        "confirmed_diagnoses": [],
+        "vitals": {
+            "bp": "90/60", "systolic": 90, "diastolic": 60, "pulse": 125,
+            "spo2": 88, "respiratory_rate": 28, "temperature": 35.8,
+            "blood_glucose": 110, "gcs": 8, "blood_type": "O+",
+        },
+        "eta_minutes": 10,
+        "field_assessments": [],
+        "medications_mentioned": [{
+            "name": "IV normal saline", "uncertain": False,
+            "qualification": "As indicated", "status": "as_indicated",
+        }],
+        "procedures_performed": [
+            "oxygen administration", "cervical spine immobilisation", "IV access",
+            "bleeding control", "continuous monitoring", "CPR not performed",
+            "Defibrillation (0 shocks delivered)",
+        ],
+        "interventions": [
+            {"name": "Oxygen administration", "status": "performed"},
+            {"name": "Cervical spine immobilisation", "status": "performed"},
+            {"name": "IV access", "status": "established"},
+            {"name": "Bleeding control", "status": "performed"},
+            {"name": "Continuous monitoring", "status": "ongoing"},
+            {"name": "CPR", "status": "not_performed"},
+            {"name": "Defibrillation", "status": "reported"},
+        ],
+        "observations": [
+            "Patient unconscious", "Laboured breathing", "Weak pulse", "GCS: 8/15",
+        ],
+        "handover_notes": [
+            "Receiving hospital notified", "Emergency Department activated",
+            "Trauma team activated", "Operating room on standby",
+            "Surgical team awaiting arrival", "Immediate trauma assessment required",
+            "Blood transfusion if required", "Urgent imaging required",
+        ],
+        "hospital_handover_items": [
+            {"note": "Receiving hospital notified", "status": "notified"},
+            {"note": "Emergency Department activated", "status": "activated"},
+            {"note": "Trauma team activated", "status": "activated"},
+            {"note": "Operating room on standby", "status": "standby"},
+            {"note": "Surgical team awaiting arrival", "status": "awaiting"},
+            {"note": "Immediate trauma assessment required", "status": "instruction"},
+            {"note": "Blood transfusion if required", "status": "instruction"},
+            {"note": "Urgent imaging required", "status": "instruction"},
+        ],
+        "patient_status": "CRITICAL AND UNSTABLE",
+        "incident_details": {
+            "incident_type": "Road Traffic Accident",
+            "mechanism": "Motorcycle Collision",
+        },
+        "missing_information": [],
+        "uncertain_fields": ["blood_type"],
+        "changes_detected": [],
+    }
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(gemini_extraction)}]},
+                }],
+            }).encode()
+
+    monkeypatch.setattr(main, "urlopen", lambda *_args, **_kwargs: FakeResponse())
+    case = client.post("/api/cases", json={"ambulance_id": "AMB-COMPLETE-HANDOVER"}).json()
+    result = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={"transcript": transcript, "source": "wispr"},
+    )
+    assert result.status_code == 200
+    body = result.json()
+    assert body["processing_engine"] == "gemini"
+    patient_case = body["case"]
+    assert patient_case["patient"]["age"] == 35
+    assert patient_case["patient"]["gender"] == "Male"
+    assert patient_case["incident"]["type"] == "Road Traffic Accident"
+    assert patient_case["incident"]["mechanism"] == "Motorcycle Collision"
+    assert "Trauma / Emergency" in patient_case["clinical_categories"]
+    assert patient_case["reported_symptoms"] == [
+        "Severe chest pain", "Breathing difficulty", "Loss of consciousness",
+    ]
+    assert patient_case["reported_injuries"] == [
+        "Suspected rib fractures", "Left femur fracture", "Multiple external injuries",
+    ]
+    assert patient_case["suspected_conditions"] == [
+        "Suspected rib fractures", "Suspected left femur fracture",
+    ]
+    assert patient_case["confirmed_diagnoses"] == []
+    assert set(patient_case["conditions"]) == {
+        "Patient unconscious", "Laboured breathing", "Weak pulse", "GCS: 8/15",
+    }
+    assert patient_case["patient_status"] == {
+        "value": "CRITICAL AND UNSTABLE",
+        "verification_status": "REPORTED",
+    }
+    assert {
+        key: patient_case["vitals"][key]["value"]
+        for key in ("bp", "systolic", "diastolic", "pulse", "spo2", "respiratory_rate",
+                    "temperature", "blood_glucose", "blood_type")
+    } == {
+        "bp": "90/60", "systolic": 90, "diastolic": 60, "pulse": 125,
+        "spo2": 88, "respiratory_rate": 28, "temperature": 35.8,
+        "blood_glucose": 110.0, "blood_type": "O+",
+    }
+    assert patient_case["vitals"]["temperature"]["status"] == "reported"
+    assert patient_case["vitals"]["blood_type"]["status"] == "pending_verification"
+    assert patient_case["eta_minutes"] == 10
+    assert {
+        main.procedure_match_key(item) for item in patient_case["procedures"]
+    } == {
+        "oxygen administration", "cervical spine immobilisation", "iv access",
+        "bleeding control", "continuous monitoring", "cpr not performed",
+        "defibrillation 0 shocks delivered",
+    }
+    assert {
+        (item["name"], item["status"]) for item in patient_case["interventions"]
+    } == {
+        ("Oxygen administration", "performed"),
+        ("Cervical spine immobilisation", "performed"),
+        ("IV access", "established"),
+        ("Bleeding control", "performed"),
+        ("Continuous monitoring", "ongoing"),
+        ("CPR", "not_performed"),
+        ("Defibrillation", "not_performed"),
+    }
+    defibrillation = next(
+        item for item in patient_case["interventions"]
+        if item["name"] == "Defibrillation"
+    )
+    assert defibrillation["details"] == "0 shocks delivered"
+    assert patient_case["medications"] == [{
+        "name": "IV normal saline", "dosage": None,
+        "qualification": "As indicated", "status": "as_indicated",
+        "verification_status": "REPORTED",
+    }]
+    assert {
+        item["note"] for item in patient_case["hospital_handover_items"]
+    } == {
+        "Receiving hospital notified", "Emergency Department activated",
+        "Trauma team activated", "Operating room on standby",
+        "Surgical team awaiting arrival", "Immediate trauma assessment required",
+        "Blood transfusion if required", "Urgent imaging required",
+    }
+    assert {
+        item["field_name"]: item["verification_status"]
+        for item in body["event"]["field_assessments"]
+        if item["field_name"] in ("blood_type", "temperature", "bp")
+    } == {
+        "blood_type": "PENDING_VERIFICATION",
+        "temperature": "REPORTED",
+        "bp": "REPORTED",
+    }
+    assert body["event"]["requires_verification"] == [{
+        "field": "blood_type", "value": "O+", "status": "pending",
+    }]
+    persisted = client.get(f"/api/cases/{case['id']}").json()
+    assert persisted["vitals"] == patient_case["vitals"]
+    assert persisted["events"][0]["field_assessments"] == body["event"]["field_assessments"]
+    assert persisted["reported_symptoms"] == patient_case["reported_symptoms"]
+    confirmed = client.post(
+        f"/api/cases/{case['id']}/verify",
+        json={
+            "event_id": body["event"]["id"],
+            "field": "blood_type",
+            "confirmed_value": "O+",
+            "action": "confirm",
+        },
+    )
+    assert confirmed.status_code == 200
+    confirmed_case = confirmed.json()
+    assert confirmed_case["vitals"]["blood_type"]["status"] == "confirmed"
+    assert confirmed_case["vitals"]["blood_type"]["verification_status"] == "CONFIRMED"
+    confirmed_assessment = next(
+        assessment for assessment in confirmed_case["events"][0]["field_assessments"]
+        if assessment["field_name"] == "blood_type"
+    )
+    assert confirmed_assessment["verification_status"] == "CONFIRMED"
+
+
+def test_unrelated_hospital_verification_does_not_make_blood_type_pending():
+    main = importlib.import_module("app.main")
+    fields = main.validated_local_extraction(
+        "Blood group O positive. Other clinical details pending hospital verification.",
+        {},
+    )
+    assert fields["blood_type"] == "O+"
+    assert "blood_type" not in fields["uncertain_fields"]
 
 
 def test_conflicting_patient_demographics_create_case_without_merging_history(monkeypatch, tmp_path):

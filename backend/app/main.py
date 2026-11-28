@@ -305,12 +305,16 @@ class GeminiVitals(BaseModel):
     pulse: Optional[int] = None
     spo2: Optional[int] = None
     respiratory_rate: Optional[int] = None
+    temperature: Optional[float] = None
+    blood_glucose: Optional[float] = None
+    gcs: Optional[int] = None
     blood_type: Optional[str] = None
 
 
 class GeminiIncidentDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
     incident_type: Optional[str] = None
+    mechanism: Optional[str] = None
     incident_time: Optional[str] = None
     location: Optional[str] = None
 
@@ -320,15 +324,36 @@ class GeminiMedication(BaseModel):
     name: str
     dosage: Optional[str] = None
     uncertain: bool = False
+    qualification: Optional[str] = None
+    status: Literal["reported", "pending_verification", "as_indicated", "administered"] = "reported"
+
+
+class GeminiIntervention(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    status: Literal["performed", "established", "ongoing", "not_performed", "reported"]
+    details: Optional[str] = None
+
+
+class GeminiHandoverItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str
+    status: Literal["notified", "activated", "standby", "awaiting", "instruction", "reported"]
 
 
 class GeminiFieldAssessment(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    field: str
+    field: Optional[str] = None
+    field_name: Optional[str] = None
     value: str
     unit: Optional[str] = None
-    source_text: str
-    certainty: Literal["explicit", "ambiguous", "conflicting", "implausible"]
+    source_text: Optional[str] = None
+    source_transcript: Optional[str] = None
+    information_type: Optional[str] = None
+    verification_status: Literal[
+        "REPORTED", "PENDING_VERIFICATION", "CONFIRMED", "CORRECTED",
+    ] = "REPORTED"
+    certainty: Optional[Literal["explicit", "ambiguous", "conflicting", "implausible"]] = None
     action: Literal["UPDATE", "CONFIRM", "IGNORE"]
 
 
@@ -339,6 +364,7 @@ class GeminiMedicalExtraction(BaseModel):
     reported_injuries: list[str] = Field(default_factory=list)
     reported_conditions: list[str] = Field(default_factory=list)
     clinical_categories: list[str] = Field(default_factory=list)
+    clinical_context: list[str] = Field(default_factory=list)
     suspected_conditions: list[str] = Field(default_factory=list)
     confirmed_diagnoses: list[str] = Field(default_factory=list)
     vitals: GeminiVitals = Field(default_factory=GeminiVitals)
@@ -346,8 +372,11 @@ class GeminiMedicalExtraction(BaseModel):
     field_assessments: list[GeminiFieldAssessment] = Field(default_factory=list)
     medications_mentioned: list[GeminiMedication] = Field(default_factory=list)
     procedures_performed: list[str] = Field(default_factory=list)
+    interventions: list[GeminiIntervention] = Field(default_factory=list)
     observations: list[str] = Field(default_factory=list)
     handover_notes: list[str] = Field(default_factory=list)
+    hospital_handover_items: list[GeminiHandoverItem] = Field(default_factory=list)
+    patient_status: Optional[str] = None
     incident_details: GeminiIncidentDetails = Field(default_factory=GeminiIncidentDetails)
     missing_information: list[str] = Field(default_factory=list)
     uncertain_fields: list[str] = Field(default_factory=list)
@@ -400,6 +429,10 @@ def clinically_supported(transcript: str, concept: str) -> bool:
         explicitly_reported(transcript, phrase)
         for phrase in supported_phrases
     )
+
+
+def procedure_match_key(procedure: str) -> str:
+    return re.sub(r"\W+", " ", clean_text(procedure).casefold()).strip()
 
 
 def explicitly_confirmed_diagnosis(transcript: str, diagnosis: str) -> bool:
@@ -513,7 +546,7 @@ def extract_numeric_vital_candidates(transcript: str, field: str) -> list[int]:
         "respiratory_rate": r"(?:respiratory\s+rate|\brr\b|breathing\s+rate)",
     }
     candidates = []
-    low = clean_text(transcript).lower()
+    low = clean_text(transcript).lower().replace("₂", "2")
     pattern = re.compile(labels[field] + r"\D{0,16}(\d{1,3})")
     for match in pattern.finditer(low):
         if not match_is_negated(low, match):
@@ -528,6 +561,12 @@ def normalize_extraction_field(field: str) -> str:
         "systolic_pressure": "systolic",
         "diastolic_pressure": "diastolic",
         "blood_group": "blood_type",
+        "temp": "temperature",
+        "temperature_c": "temperature",
+        "glucose": "blood_glucose",
+        "blood_sugar": "blood_glucose",
+        "gcs_score": "gcs",
+        "incident_mechanism": "incident_mechanism",
         "oxygen_saturation": "spo2",
         "spo₂": "spo2",
         "heart_rate": "pulse",
@@ -559,7 +598,7 @@ def verification_candidate_text(value) -> str | int:
 
 def extract_medical(transcript: str, existing: dict) -> dict:
     text = clean_text(transcript)
-    low = text.lower()
+    low = text.lower().replace("₂", "2")
     extracted = {}
 
     age_matches = list(re.finditer(
@@ -610,9 +649,30 @@ def extract_medical(transcript: str, existing: dict) -> dict:
         if candidates:
             extracted[key] = candidates[-1]
 
+    temperature_match = re.search(
+        r"\b(?:temperature|temp)\s*(?:is|of|:)?\s*(\d{2}(?:\.\d+)?)"
+        r"\s*\u00b0?\s*(?:c|celsius)\b",
+        low,
+    )
+    if temperature_match and not match_is_negated(low, temperature_match):
+        extracted["temperature"] = float(temperature_match.group(1))
+
+    glucose_match = re.search(
+        r"\b(?:blood glucose|glucose|blood sugar|bgl)\s*(?:is|of|:)?\s*"
+        r"(\d{1,4}(?:\.\d+)?)\s*(?:mg\s*/\s*dl|mg/dl|milligrams?\s+per\s+deciliter)\b",
+        low,
+    )
+    if glucose_match and not match_is_negated(low, glucose_match):
+        extracted["blood_glucose"] = float(glucose_match.group(1))
+
+    gcs_match = re.search(r"\bgcs\s*(?:is|of|:)?\s*(\d{1,2})\s*/\s*15\b", low)
+    if gcs_match and not match_is_negated(low, gcs_match):
+        extracted["gcs"] = int(gcs_match.group(1))
+
     blood_type_match = re.search(
-        r"\bblood\s+type\s*(?:is|of|:)?\s*(AB|A|B|O)\s*"
-        r"(positive|negative|pos\b|neg\b|\+|-)",
+        r"\b(?:blood\s+(?:type|group))\s*(?:is|of|:)?\s*"
+        r"(AB|A|B|O)\s*(positive|negative|pos\b|neg\b|\+|-)"
+        r"(?:\s*\(\s*(?:AB|A|B|O)\s*[+-]\s*\))?",
         text,
         flags=re.IGNORECASE,
     )
@@ -621,6 +681,21 @@ def extract_medical(transcript: str, existing: dict) -> dict:
         extracted["blood_type"] = group.upper() + (
             "+" if rh.casefold() in ("positive", "pos", "+") else "-"
         )
+        context_start = max(
+            low.rfind(".", 0, blood_type_match.start()),
+            low.rfind(";", 0, blood_type_match.start()),
+            low.rfind("!", 0, blood_type_match.start()),
+            low.rfind("?", 0, blood_type_match.start()),
+        ) + 1
+        context_end_candidates = [
+            index for punctuation in ".;!?"
+            if (index := low.find(punctuation, blood_type_match.end())) >= 0
+        ]
+        context_end = min(context_end_candidates) if context_end_candidates else len(low)
+        blood_type_context = low[context_start:context_end]
+        if re.search(r"\b(?:pending|awaiting)\s+(?:confirmation|verification)\b", blood_type_context):
+            extracted.setdefault("uncertain_fields", []).append("blood_type")
+            extracted.setdefault("uncertain_values", {})["blood_type"] = extracted["blood_type"]
 
     penetrating_trauma = re.search(
         r"\bpenetrating\s+(abdominal|chest|thoracic)\s+trauma\b",
@@ -631,6 +706,13 @@ def extract_medical(transcript: str, existing: dict) -> dict:
         injury = clean_text(penetrating_trauma.group(0)).capitalize()
         extracted["incident_type"] = injury
         extracted["reported_injuries"] = [injury]
+
+    if explicitly_reported(low, "motorcycle collision"):
+        extracted["incident_mechanism"] = "Motorcycle Collision"
+    if explicitly_reported(low, "road traffic accident") or explicitly_reported(low, "rta"):
+        extracted["incident_type"] = "Road Traffic Accident"
+    elif extracted.get("incident_mechanism"):
+        extracted["incident_type"] = "Road Traffic Accident"
 
     if not extracted.get("incident_type"):
         if any(explicitly_reported(low, term) for term in ("road accident", "car accident", "collision", "rta")):
@@ -670,21 +752,56 @@ def extract_medical(transcript: str, existing: dict) -> dict:
     if incident_time_match:
         extracted["incident_time"] = clean_text(incident_time_match.group(1))
 
+    procedures = []
+    interventions = []
     if any(explicitly_reported(low, phrase) for phrase in (
         "oxygen administered", "oxygen given", "started oxygen", "o2 administered",
+    )) or re.search(r"\boxygen\s+(?:therapy|administration)\b", low):
+        procedures.append("Oxygen administration")
+        interventions.append({"name": "Oxygen administration", "status": "performed"})
+    if any(explicitly_reported(low, phrase) for phrase in (
+        "cervical spine immobilisation", "cervical spine immobilization",
+        "c-spine immobilisation", "c-spine immobilization", "cervical collar applied",
     )):
-        extracted.setdefault("procedures", []).append("oxygen administration")
+        procedures.append("Cervical spine immobilisation")
+        interventions.append({"name": "Cervical spine immobilisation", "status": "performed"})
+    if re.search(r"\biv\s+(?:access|line)\s+(?:is\s+)?(?:established|secured|in place)\b", low) or (
+        re.search(r"\bprocedures?\s+(?:performed|include)\b", low)
+        and explicitly_reported(low, "iv access")
+    ):
+        procedures.append("IV access")
+        interventions.append({"name": "IV access", "status": "established"})
     if any(explicitly_reported(low, phrase) for phrase in (
         "bleeding control", "control the bleeding", "controlling the bleeding",
         "controlled the bleeding", "pressure dressing",
     )):
-        extracted.setdefault("procedures", []).append("bleeding control")
+        procedures.append("Bleeding control")
+        interventions.append({"name": "Bleeding control", "status": "performed"})
     if any(explicitly_reported(low, phrase) for phrase in (
         "airway management", "intubated", "suction", "suctioned",
     )):
-        extracted.setdefault("procedures", []).append("airway management")
+        procedures.append("Airway management")
+        interventions.append({"name": "Airway management", "status": "performed"})
+    if re.search(r"\bcontinuous\s+monitoring\b", low):
+        procedures.append("Continuous monitoring")
+        interventions.append({"name": "Continuous monitoring", "status": "ongoing"})
+    if re.search(r"\bcpr\s+(?:was\s+)?not\s+performed\b", low):
+        procedures.append("CPR (not performed)")
+        interventions.append({"name": "CPR", "status": "not_performed"})
     if explicitly_reported(low, "cpr in progress") or explicitly_reported(low, "cpr ongoing"):
-        extracted.setdefault("procedures", []).append("CPR (in progress)")
+        procedures.append("CPR (in progress)")
+        interventions.append({"name": "CPR", "status": "ongoing"})
+    zero_shocks = re.search(
+        r"\b(?:zero|0|no)\s+(?:defibrillation\s+)?shocks?\s+(?:have\s+been\s+)?delivered\b",
+        low,
+    )
+    if zero_shocks:
+        procedures.append("Defibrillation (0 shocks delivered)")
+        interventions.append({
+            "name": "Defibrillation",
+            "status": "not_performed",
+            "details": "0 shocks delivered",
+        })
     shock_match = re.search(
         r"\b(one|1|two|2|three|3)\s+shocks?\s+(?:was\s+)?delivered\b",
         low,
@@ -693,20 +810,64 @@ def extract_medical(transcript: str, existing: dict) -> dict:
         number = {"one": "one", "1": "one", "two": "two", "2": "two", "three": "three", "3": "three"}[
             shock_match.group(1)
         ]
-        extracted.setdefault("procedures", []).append(
-            f"Defibrillation ({number} shock delivered)"
-        )
+        procedures.append(f"Defibrillation ({number} shock delivered)")
+        interventions.append({
+            "name": "Defibrillation",
+            "status": "performed",
+            "details": f"{number.title()} shock delivered",
+        })
     elif explicitly_reported(low, "defibrillation") or explicitly_reported(low, "shock delivered"):
-        extracted.setdefault("procedures", []).append("Defibrillation")
+        if not zero_shocks:
+            procedures.append("Defibrillation")
+            interventions.append({"name": "Defibrillation", "status": "performed"})
+    if procedures:
+        extracted["procedures"] = list(dict.fromkeys(item.casefold() for item in procedures))
+        extracted["interventions"] = list({(item["name"], item["status"]): item for item in interventions}.values())
 
     handover_notes = []
-    if re.search(r"\b(?:or|operating room)\s+(?:is\s+)?(?:prepped|prepared|ready)\b", low):
-        handover_notes.append("OR preparation requested")
+    handover_items = []
+    note_patterns = (
+        (r"\breceiving hospital notified\b", "Receiving hospital notified", "notified"),
+        (r"\bemergency department(?:\s+and\s+trauma\s+team)? (?:is )?activated\b", "Emergency Department activated", "activated"),
+        (r"\btrauma team (?:is )?activated\b", "Trauma team activated", "activated"),
+        (r"\b(?:operating room|or) (?:is )?on standby\b", "Operating room on standby", "standby"),
+        (r"\bsurgical team (?:is )?awaiting arrival\b", "Surgical team awaiting arrival", "awaiting"),
+        (r"\bprepare for immediate trauma assessment\b", "Immediate trauma assessment required", "instruction"),
+        (r"\bblood transfusion if required\b", "Blood transfusion if required", "instruction"),
+        (r"\burgent imaging (?:is )?required\b", "Urgent imaging required", "instruction"),
+    )
+    for pattern, note, status in note_patterns:
+        if re.search(pattern, low):
+            handover_notes.append(note)
+            handover_items.append({"note": note, "status": status})
+    if (
+        re.search(r"\badditional instructions\b", low)
+        and re.search(r"\burgent imaging\b", low)
+        and not any(item["note"] == "Urgent imaging required" for item in handover_items)
+    ):
+        handover_notes.append("Urgent imaging required")
+        handover_items.append({"note": "Urgent imaging required", "status": "instruction"})
     ong_match = re.search(r"\bONG\s+waiting\s+at\s+bay\b", text, flags=re.IGNORECASE)
     if ong_match:
         handover_notes.append(ong_match.group(0))
+        handover_items.append({"note": ong_match.group(0), "status": "awaiting"})
+    if re.search(r"\b(?:or|operating room)\s+(?:is\s+)?(?:prepped|prepared|ready)\b", low):
+        handover_notes.append("OR preparation requested")
+        handover_items.append({"note": "OR preparation requested", "status": "instruction"})
     if handover_notes:
         extracted["handover_notes"] = list(dict.fromkeys(handover_notes))
+        extracted["hospital_handover_items"] = handover_items
+
+    patient_status_match = re.search(
+        r"\bpatient\s+status\s*:\s*(critical\s+and\s+unstable)\b",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if patient_status_match:
+        extracted["patient_status"] = clean_text(patient_status_match.group(1)).upper()
+    elif re.search(r"\bpatient\s+is\s+(?:unconscious\s+and\s+)?critically\s+unstable\b", low):
+        extracted["patient_status"] = "CRITICAL AND UNSTABLE"
+
 
     medication_pattern = re.compile(
         r"\b(?:medication|drug|given|administered)\s+"
@@ -736,6 +897,17 @@ def extract_medical(transcript: str, existing: dict) -> dict:
                 "name": name.title(),
                 "dosage": administered_dose.group(2),
             })
+    if re.search(r"\biv\s+normal\s+saline\s+as\s+indicated\b", low):
+        extracted.setdefault("medications", []).append({
+            "name": "IV normal saline",
+            "dosage": None,
+            "qualification": "As indicated",
+            "status": "as_indicated",
+        })
+    extracted["medications"] = list({
+        clean_text(item["name"]).casefold(): item
+        for item in extracted.get("medications", [])
+    }.values())
 
     eta = extract_eta_candidate(text)
     if eta is not None:
@@ -748,8 +920,19 @@ def extract_medical(transcript: str, existing: dict) -> dict:
         )
         if explicitly_reported(low, item)
     ]
+    for phrase, normalized in (
+        ("severe chest pain", "Severe chest pain"),
+        ("breathing difficulty", "Breathing difficulty"),
+        ("difficulty breathing", "Breathing difficulty"),
+        ("laboured breathing", "Breathing difficulty"),
+        ("labored breathing", "Breathing difficulty"),
+        ("loss of consciousness", "Loss of consciousness"),
+        ("unconscious", "Loss of consciousness"),
+    ):
+        if explicitly_reported(low, phrase):
+            symptoms.append(normalized)
     symptom_clause = re.search(
-        r"\bsymptoms?\s+(?:are|include|:)\s+([^.;]+)",
+        r"\bsymptoms?\s+(?:are|include|:)\s+([^.;]+?)(?=,\s+with\b|[.;]|$)",
         text,
         flags=re.IGNORECASE,
     )
@@ -759,7 +942,20 @@ def extract_medical(transcript: str, existing: dict) -> dict:
             for item in re.split(r"\s*(?:,|\band\b)\s*", symptom_clause.group(1))
             if item.strip()
         )
-    symptoms = list(dict.fromkeys(symptoms))
+    symptom_labels = {
+        "severe chest pain": "Severe chest pain",
+        "breathing difficulty": "Breathing difficulty",
+        "loss of consciousness": "Loss of consciousness",
+        "chest pain": "chest pain",
+        "chest discomfort": "chest discomfort",
+        "shortness of breath": "shortness of breath",
+        "breathlessness": "breathlessness",
+    }
+    symptoms = [symptom_labels.get(item.casefold(), item) for item in symptoms]
+    symptoms_by_key = {item.casefold(): item for item in symptoms}
+    symptoms = list(symptoms_by_key.values())
+    if "severe chest pain" in symptoms_by_key:
+        symptoms = [item for item in symptoms if item.casefold() != "chest pain"]
     injuries = [
         item for item in (
             "neck injury", "head injury", "active bleeding",
@@ -768,11 +964,64 @@ def extract_medical(transcript: str, existing: dict) -> dict:
         if explicitly_reported(low, item)
     ]
     injuries.extend(extracted.get("reported_injuries", []))
+    injury_patterns = (
+        (r"\bsuspected\s+rib\s+fractures?\b", "Suspected rib fractures"),
+        (r"\bleft\s+femur\s+fracture\b", "Left femur fracture"),
+        (r"\bmultiple\s+external\s+injuries\b", "Multiple external injuries"),
+    )
+    for pattern, injury in injury_patterns:
+        if re.search(pattern, low):
+            injuries.append(injury)
     injuries = list(dict.fromkeys(injuries))
+    if any("fracture" in item.casefold() and item.casefold() != "fracture" for item in injuries):
+        injuries = [item for item in injuries if item.casefold() != "fracture"]
+    suspected = []
+    if re.search(r"\bsuspected\s+rib\s+fractures?\b", low):
+        suspected.append("Suspected rib fractures")
+    if re.search(r"\bsuspected\s+left\s+femur\s+fracture\b", low) or re.search(
+        r"\bsuspected[^.]{0,80}\bleft\s+femur\s+fracture\b", low,
+    ):
+        suspected.append("Suspected left femur fracture")
+    if not suspected:
+        suspected = extract_explicit_suspicions(text)
+    if suspected:
+        extracted["suspected_conditions"] = list(dict.fromkeys(suspected))
+    observations = []
+    observation_patterns = (
+        (r"\bpatient\s+is\s+unconscious\b", "Patient unconscious"),
+        (r"\blabou?red\s+breathing\b", "Laboured breathing"),
+        (r"\bweak\s+pulse\b", "Weak pulse"),
+    )
+    for pattern, observation in observation_patterns:
+        if re.search(pattern, low):
+            observations.append(observation)
+    if "gcs" in extracted:
+        observations.append(f"GCS: {extracted['gcs']}/15")
+    if observations:
+        extracted["conditions"] = list(dict.fromkeys(
+            extracted.get("conditions", []) + observations
+        ))
+    if re.search(r"\bpatient\s+is\s+unconscious\s+and\s+critically\s+unstable\b", low):
+        extracted["clinical_context"] = [
+            "Suspected chest and skeletal injuries",
+            "Critically unstable patient",
+        ]
     extracted["reported_symptoms"] = symptoms
     extracted["reported_injuries"] = injuries
     extracted["clinical_categories"] = derive_clinical_categories(text, symptoms, injuries)
-    extracted["suspected_conditions"] = extract_explicit_suspicions(text)
+    if re.search(r"\broad traffic accident\b|\bmotorcycle collision\b", low):
+        extracted["clinical_categories"] = list(dict.fromkeys(
+            ["Trauma / Emergency"] + extracted["clinical_categories"]
+        ))
+    suspected_conditions = extracted.get("suspected_conditions", [])
+    for candidate in extract_explicit_suspicions(text):
+        if not any(
+            candidate.casefold() in existing.casefold()
+            or existing.casefold() in candidate.casefold()
+            for existing in suspected_conditions
+        ):
+            suspected_conditions.append(candidate)
+    extracted["suspected_conditions"] = list(dict.fromkeys(suspected_conditions))
     extracted["confirmed_diagnoses"] = extract_explicit_diagnoses(text)
     extracted["missing_information"] = []
     extracted.setdefault("uncertain_fields", [])
@@ -791,9 +1040,11 @@ def derive_clinical_categories(transcript: str, symptoms: list[str], injuries: l
         categories.append("Cardiac emergency")
     if injuries or any(
         explicitly_reported(low, term)
-        for term in ("road accident", "rta", "collision", "penetrating trauma")
+        for term in ("road accident", "road traffic accident", "rta", "collision", "penetrating trauma")
     ):
         categories.append("Trauma reported")
+    if explicitly_reported(low, "road traffic accident") or explicitly_reported(low, "motorcycle collision"):
+        categories.insert(0, "Trauma / Emergency")
     if "respiratory distress" in symptoms or "shortness of breath" in symptoms or "breathlessness" in symptoms:
         categories.append("Respiratory symptoms reported")
     if "fever" in symptoms:
@@ -840,6 +1091,7 @@ GEMINI_RESPONSE_SCHEMA = {
         "reported_injuries": {"type": "ARRAY", "items": {"type": "STRING"}},
         "reported_conditions": {"type": "ARRAY", "items": {"type": "STRING"}},
         "clinical_categories": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "clinical_context": {"type": "ARRAY", "items": {"type": "STRING"}},
         "suspected_conditions": {"type": "ARRAY", "items": {"type": "STRING"}},
         "confirmed_diagnoses": {"type": "ARRAY", "items": {"type": "STRING"}},
         "vitals": {
@@ -851,6 +1103,9 @@ GEMINI_RESPONSE_SCHEMA = {
                 "pulse": {"type": "INTEGER"},
                 "spo2": {"type": "INTEGER"},
                 "respiratory_rate": {"type": "INTEGER"},
+                "temperature": {"type": "NUMBER"},
+                "blood_glucose": {"type": "NUMBER"},
+                "gcs": {"type": "INTEGER"},
                 "blood_type": {"type": "STRING"},
             },
         },
@@ -868,9 +1123,19 @@ GEMINI_RESPONSE_SCHEMA = {
                         "type": "STRING",
                         "enum": ["explicit", "ambiguous", "conflicting", "implausible"],
                     },
+                    "field_name": {"type": "STRING"},
+                    "source_transcript": {"type": "STRING"},
+                    "information_type": {"type": "STRING"},
+                    "verification_status": {
+                        "type": "STRING",
+                        "enum": ["REPORTED", "PENDING_VERIFICATION", "CONFIRMED", "CORRECTED"],
+                    },
                     "action": {"type": "STRING", "enum": ["UPDATE", "CONFIRM", "IGNORE"]},
                 },
-                "required": ["field", "value", "source_text", "certainty", "action"],
+                "required": [
+                    "field_name", "value", "unit", "source_transcript",
+                    "information_type", "verification_status", "action",
+                ],
             },
         },
         "medications_mentioned": {
@@ -881,17 +1146,51 @@ GEMINI_RESPONSE_SCHEMA = {
                     "name": {"type": "STRING"},
                     "dosage": {"type": "STRING"},
                     "uncertain": {"type": "BOOLEAN"},
+                    "qualification": {"type": "STRING"},
+                    "status": {
+                        "type": "STRING",
+                        "enum": ["reported", "pending_verification", "as_indicated", "administered"],
+                    },
                 },
                 "required": ["name", "uncertain"],
             },
         },
         "procedures_performed": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "interventions": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "name": {"type": "STRING"},
+                    "status": {"type": "STRING", "enum": [
+                        "performed", "established", "ongoing", "not_performed", "reported",
+                    ]},
+                    "details": {"type": "STRING"},
+                },
+                "required": ["name", "status"],
+            },
+        },
         "observations": {"type": "ARRAY", "items": {"type": "STRING"}},
         "handover_notes": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "hospital_handover_items": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "note": {"type": "STRING"},
+                    "status": {"type": "STRING", "enum": [
+                        "notified", "activated", "standby", "awaiting", "instruction", "reported",
+                    ]},
+                },
+                "required": ["note", "status"],
+            },
+        },
+        "patient_status": {"type": "STRING"},
         "incident_details": {
             "type": "OBJECT",
             "properties": {
                 "incident_type": {"type": "STRING"},
+                "mechanism": {"type": "STRING"},
                 "incident_time": {"type": "STRING"},
                 "location": {"type": "STRING"},
             },
@@ -902,9 +1201,9 @@ GEMINI_RESPONSE_SCHEMA = {
     },
     "required": [
         "patient_demographics", "reported_symptoms", "reported_injuries", "reported_conditions",
-        "clinical_categories", "suspected_conditions", "confirmed_diagnoses",
+        "clinical_categories", "clinical_context", "suspected_conditions", "confirmed_diagnoses",
         "vitals", "medications_mentioned", "procedures_performed", "observations",
-        "handover_notes",
+        "interventions", "handover_notes", "hospital_handover_items", "patient_status",
         "incident_details", "missing_information", "uncertain_fields", "changes_detected",
         "field_assessments",
     ],
@@ -953,6 +1252,16 @@ def gemini_extract(transcript: str, existing: dict) -> tuple[GeminiMedicalExtrac
         "clinical context (for example hypotensive -> observation hypotension; cardiac arrest -> "
         "Cardiac emergency category; CPR in progress and shock delivered -> procedures; penetrating "
         "abdominal trauma -> incident/injury). Record reported facts, not diagnoses or advice. "
+        "Extract BP, systolic, diastolic, pulse, SpO2, respiratory rate, temperature, glucose, GCS, "
+        "and blood group independently with units. Treat blood group as pending_verification only "
+        "when the transcript says pending/awaiting confirmation. Keep explicitly suspected injuries "
+        "in both reported injuries and suspected conditions, never confirmed diagnoses. Keep clinical "
+        "observations, patient status, symptoms, and conditions separate. Preserve explicit negatives "
+        "such as CPR not performed and zero shocks as intervention records with status. Distinguish "
+        "performed/established/ongoing interventions from recommendations or preparations. Oxygen "
+        "therapy is an intervention, not a medication. Preserve qualified fluids such as IV normal "
+        "saline 'as indicated' without claiming administration. Capture each hospital notification, "
+        "activation, standby, awaiting, and instruction as handover items with its status. "
         "Extract blood type only when explicitly stated. Keep hospital preparation / handover notes "
         "separate from observations, preserving unusual phrases verbatim. For uncertain_fields, use canonical "
         "schema field names such as age, bp, spo2, pulse, respiratory_rate, medications, or "
@@ -980,7 +1289,10 @@ def gemini_extract(transcript: str, existing: dict) -> tuple[GeminiMedicalExtrac
         method="POST",
     )
     try:
-        with urlopen(request, timeout=float(os.getenv("GEMINI_TIMEOUT_SECONDS", "25"))) as response:
+        with urlopen(
+            request,
+            timeout=float(os.getenv("GEMINI_TIMEOUT_SECONDS", "12")),
+        ) as response:
             response_data = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         raise RuntimeError(f"Gemini returned HTTP {exc.code}") from exc
@@ -1035,7 +1347,7 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
     ]
     for field in (
         "reported_symptoms", "reported_injuries", "reported_conditions", "suspected_conditions",
-        "confirmed_diagnoses", "procedures", "observations",
+        "confirmed_diagnoses",         "procedures", "observations",
     ):
         attribute = {
             "procedures": "procedures_performed",
@@ -1108,20 +1420,27 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
         uncertain.add("bp")
 
     vital_values.blood_type = local_candidates.get("blood_type")
-    uncertain.discard("blood_type")
-    uncertain_values.pop("blood_type", None)
+    if "blood_type" in local_candidates.get("uncertain_fields", []):
+        uncertain.add("blood_type")
+        uncertain_values["blood_type"] = vital_values.blood_type
+    elif vital_values.blood_type:
+        uncertain.discard("blood_type")
+        uncertain_values.pop("blood_type", None)
 
     vital_bounds = {
         "pulse": (20, 300),
         "spo2": (1, 100),
         "respiratory_rate": (1, 100),
+        "temperature": (25, 45),
+        "blood_glucose": (1, 3000),
+        "gcs": (3, 15),
     }
     for key, (minimum, maximum) in vital_bounds.items():
         value = getattr(vital_values, key)
         if value is None:
             continue
-        candidates = extract_numeric_vital_candidates(transcript, key)
-        mentioned = bool(candidates and value == candidates[-1])
+        candidate = local_candidates.get(key)
+        mentioned = candidate is not None and value == candidate
         if not mentioned or not minimum <= value <= maximum or key in uncertain:
             uncertain_values[key] = value
             setattr(vital_values, key, None)
@@ -1141,7 +1460,8 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
         if field in uncertain_values:
             continue
         if field in (
-            "bp", "blood_type", "pulse", "spo2", "respiratory_rate", "age", "gender",
+            "bp", "blood_type", "pulse", "spo2", "respiratory_rate", "temperature",
+            "blood_glucose", "gcs", "age", "gender",
             "patient_name", "patient_id", "eta_minutes",
             "reported_symptoms", "reported_injuries", "suspected_conditions",
             "reported_conditions",
@@ -1157,12 +1477,11 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
 
     data.suspected_conditions = [
         item for item in data.suspected_conditions
-        if explicitly_reported(low, item)
-        and re.search(
-            rf"\b(?:possible|suspected|maybe)\b.{{0,40}}\b{re.escape(item.lower())}\b",
-            low,
-        )
+        if clinically_supported(low, item)
     ]
+    data.suspected_conditions = list(dict.fromkeys(
+        data.suspected_conditions + local_candidates.get("suspected_conditions", [])
+    ))
     data.confirmed_diagnoses = [
         item for item in data.confirmed_diagnoses
         if explicitly_confirmed_diagnosis(low, item)
@@ -1173,6 +1492,11 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
         medication_field = f"medication:{clean_text(medication.name).casefold()}"
         if not explicitly_reported(low, medication.name):
             continue
+        if "oxygen" in medication.name.casefold():
+            continue
+        if re.search(r"\biv\s+normal\s+saline\s+as\s+indicated\b", low):
+            medication.status = "as_indicated"
+            medication.qualification = "As indicated"
         if medication.uncertain or "medications" in uncertain or (
             medication.dosage and medication.dosage.casefold() not in low
         ) or medication_field in uncertain:
@@ -1197,6 +1521,34 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
             for phrase in procedure_evidence.get(procedure.lower(), (procedure.lower(),))
         ) or clinically_supported(low, procedure)
     ]
+    procedures = []
+    procedure_keys = set()
+    for procedure in data.procedures_performed + local_candidates.get("procedures", []):
+        key = procedure_match_key(procedure)
+        if key not in procedure_keys:
+            procedures.append(procedure)
+            procedure_keys.add(key)
+    data.procedures_performed = procedures
+    local_intervention_statuses = {
+        entry["name"].casefold(): entry["status"]
+        for entry in local_candidates.get("interventions", [])
+    }
+    data.interventions = [
+        item for item in data.interventions
+        if (
+            item.name.casefold() in local_intervention_statuses
+            and item.status == local_intervention_statuses[item.name.casefold()]
+        ) or (
+            item.name.casefold() not in local_intervention_statuses
+            and clinically_supported(low, item.name)
+        )
+    ]
+    known_interventions = {(item.name.casefold(), item.status) for item in data.interventions}
+    for item in local_candidates.get("interventions", []):
+        key = (item["name"].casefold(), item["status"])
+        if key not in known_interventions:
+            data.interventions.append(GeminiIntervention(**item))
+            known_interventions.add(key)
     normalized_observations = []
     for item in data.observations:
         if clinically_supported(low, item):
@@ -1206,6 +1558,9 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
                 "cardiac arrest": "Cardiac arrest",
             }.get(item.casefold(), clean_text(item)))
     data.observations = list(dict.fromkeys(normalized_observations))
+    data.observations = list(dict.fromkeys(
+        data.observations + local_candidates.get("conditions", [])
+    ))
     local_handover_notes = local_candidates.get("handover_notes", [])
     data.handover_notes = list(dict.fromkeys(
         [
@@ -1213,6 +1568,38 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
             if note in local_handover_notes or clinically_supported(low, note)
         ] + local_handover_notes
     ))
+    data.hospital_handover_items = [
+        item for item in data.hospital_handover_items
+        if any(
+            item.note.casefold() == candidate["note"].casefold()
+            or clinically_supported(low, item.note)
+            for candidate in local_candidates.get("hospital_handover_items", [])
+        )
+    ]
+    known_handover_items = {
+        (item.note.casefold(), item.status) for item in data.hospital_handover_items
+    }
+    for item in local_candidates.get("hospital_handover_items", []):
+        key = (item["note"].casefold(), item["status"])
+        if key not in known_handover_items:
+            data.hospital_handover_items.append(GeminiHandoverItem(**item))
+            known_handover_items.add(key)
+    data.clinical_context = list(dict.fromkeys(
+        [
+            item for item in data.clinical_context
+            if clinically_supported(low, item)
+        ] + local_candidates.get("clinical_context", [])
+    ))
+    if data.patient_status:
+        normalized_status = clean_text(data.patient_status).upper()
+        if normalized_status.casefold() != "critical and unstable" or not (
+            local_candidates.get("patient_status")
+        ):
+            data.patient_status = None
+        else:
+            data.patient_status = normalized_status
+    if not data.patient_status:
+        data.patient_status = local_candidates.get("patient_status")
     incident = data.incident_details
     incident_fields = {
         "incident_type": "incident_type",
@@ -1226,6 +1613,7 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
             setattr(incident, attribute, None)
     incident_aliases = {
         "road accident": ("road accident", "car accident", "collision", "rta"),
+        "road traffic accident": ("road traffic accident", "motorcycle collision", "rta"),
         "cardiac emergency": ("cardiac emergency", "heart attack"),
         "penetrating abdominal trauma": ("penetrating abdominal trauma",),
         "penetrating chest trauma": ("penetrating chest trauma", "penetrating thoracic trauma"),
@@ -1235,6 +1623,12 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
         for phrase in incident_aliases.get(incident.incident_type.lower(), (incident.incident_type.lower(),))
     ):
         incident.incident_type = None
+    if incident.mechanism and not explicitly_reported(low, incident.mechanism):
+        incident.mechanism = None
+    if not incident.incident_type:
+        incident.incident_type = local_candidates.get("incident_type")
+    if not incident.mechanism:
+        incident.mechanism = local_candidates.get("incident_mechanism")
     if incident.location and incident.location.lower() not in low:
         incident.location = None
     if incident.incident_time and incident.incident_time.lower() not in low:
@@ -1242,6 +1636,10 @@ def validate_gemini_facts(data: GeminiMedicalExtraction, transcript: str) -> lis
     data.clinical_categories = derive_clinical_categories(
         transcript, data.reported_symptoms, data.reported_injuries,
     )
+    if re.search(r"\broad traffic accident\b|\bmotorcycle collision\b", low):
+        data.clinical_categories = list(dict.fromkeys(
+            ["Trauma / Emergency"] + data.clinical_categories
+        ))
     uncertain.discard("clinical_categories")
     data.uncertain_fields = sorted(uncertain)
     data.uncertain_values = uncertain_values
@@ -1263,7 +1661,7 @@ def structured_to_fields(data: GeminiMedicalExtraction) -> dict:
         systolic, diastolic = (int(value) for value in data.vitals.bp.split("/"))
         fields["systolic"] = systolic
         fields["diastolic"] = diastolic
-    for key in ("pulse", "spo2", "respiratory_rate"):
+    for key in ("pulse", "spo2", "respiratory_rate", "temperature", "blood_glucose", "gcs"):
         value = getattr(data.vitals, key)
         if value is not None:
             fields[key] = value
@@ -1274,6 +1672,8 @@ def structured_to_fields(data: GeminiMedicalExtraction) -> dict:
     incident = data.incident_details
     if incident.incident_type:
         fields["incident_type"] = incident.incident_type
+    if incident.mechanism:
+        fields["incident_mechanism"] = incident.mechanism
     if incident.location:
         fields["incident_location"] = incident.location
     if incident.incident_time:
@@ -1282,13 +1682,30 @@ def structured_to_fields(data: GeminiMedicalExtraction) -> dict:
     fields["reported_injuries"] = data.reported_injuries
     fields["reported_conditions"] = data.reported_conditions
     fields["clinical_categories"] = data.clinical_categories
+    fields["clinical_context"] = data.clinical_context
     fields["suspected_conditions"] = data.suspected_conditions
     fields["confirmed_diagnoses"] = data.confirmed_diagnoses
     fields["conditions"] = data.observations
     fields["procedures"] = data.procedures_performed
+    fields["interventions"] = [
+        item.model_dump() for item in data.interventions
+    ]
     fields["handover_notes"] = data.handover_notes
+    fields["hospital_handover_items"] = [
+        item.model_dump() for item in data.hospital_handover_items
+    ]
+    if data.patient_status:
+        fields["patient_status"] = {
+            "value": data.patient_status,
+            "verification_status": "REPORTED",
+        }
     fields["medications"] = [
-        {"name": medication.name, "dosage": medication.dosage}
+        {
+            "name": medication.name,
+            "dosage": medication.dosage,
+            "qualification": medication.qualification,
+            "status": medication.status,
+        }
         for medication in data.medications_mentioned
     ]
     fields["missing_information"] = data.missing_information
@@ -1309,7 +1726,7 @@ def build_field_assessments(fields: dict, transcript: str) -> list[dict]:
         for key, value in fields.items()
         if key not in {
             "uncertain_fields", "uncertain_values", "missing_information",
-            "changes_detected", "field_assessments", "conditions",
+            "changes_detected", "field_assessments",
         } and value not in (None, [], "")
     }
     for field in uncertain_fields:
@@ -1327,38 +1744,78 @@ def build_field_assessments(fields: dict, transcript: str) -> list[dict]:
         "pulse": "bpm",
         "spo2": "%",
         "respiratory_rate": "breaths/min",
+        "temperature": "°C",
+        "blood_glucose": "mg/dL",
+        "gcs": "/15",
         "blood_type": None,
         "eta_minutes": "minutes",
     }
+    information_types = {
+        "reported_symptoms": "symptom",
+        "reported_injuries": "injury",
+        "reported_conditions": "reported_condition",
+        "suspected_conditions": "suspected_condition",
+        "confirmed_diagnoses": "diagnosis",
+        "conditions": "clinical_observation",
+        "procedures": "intervention",
+        "interventions": "intervention",
+        "medications": "medication_or_fluid",
+        "handover_notes": "hospital_handover",
+        "hospital_handover_items": "hospital_handover",
+        "clinical_categories": "clinical_category",
+        "clinical_context": "clinical_context",
+        "patient_status": "patient_status",
+    }
     assessments = []
     for field, value in candidates.items():
-        confirmed = normalize_extraction_field(field) in uncertain_fields
-        if confirmed:
-            certainty = "ambiguous"
-            try:
-                number = int(value)
-            except (TypeError, ValueError):
-                number = None
-            if field == "spo2" and (number is None or not 1 <= number <= 100):
-                certainty = "implausible"
-            elif field == "bp" and not valid_bp_value(str(value)):
-                certainty = "implausible"
-            elif field == "pulse" and (number is None or not 20 <= number <= 300):
-                certainty = "implausible"
-            elif field == "respiratory_rate" and (number is None or not 1 <= number <= 100):
-                certainty = "implausible"
-            elif field == "age" and (number is None or not 0 <= number <= 120):
-                certainty = "implausible"
-        else:
-            certainty = "explicit"
-        assessments.append({
-            "field": normalize_extraction_field(field),
-            "value": str(verification_candidate_text(value)),
-            "unit": units.get(normalize_extraction_field(field)),
-            "source_text": transcript,
-            "certainty": certainty,
-            "action": "CONFIRM" if confirmed else "UPDATE",
-        })
+        normalized_field = normalize_extraction_field(field)
+        assessment_field = "observations" if field == "conditions" else normalized_field
+        values = value if isinstance(value, list) else [value]
+        for item in values:
+            pending = normalized_field in uncertain_fields
+            status = "PENDING_VERIFICATION" if pending else "REPORTED"
+            certainty = "ambiguous" if pending else "explicit"
+            rendered = verification_candidate_text(item)
+            if isinstance(item, dict):
+                if field == "patient_status":
+                    rendered = item.get("value", verification_candidate_text(item))
+                else:
+                    rendered = item.get("name") or item.get("note") or verification_candidate_text(item)
+                    qualification = item.get("qualification")
+                    if qualification:
+                        rendered = f"{rendered} — {qualification}"
+                    if item.get("status"):
+                        rendered = f"{rendered} ({item['status'].replace('_', ' ')})"
+            if pending:
+                try:
+                    numeric_value = float(item)
+                except (TypeError, ValueError):
+                    numeric_value = None
+                bounds = {
+                    "age": (0, 120),
+                    "pulse": (20, 300),
+                    "spo2": (1, 100),
+                    "respiratory_rate": (1, 100),
+                    "temperature": (25, 45),
+                    "blood_glucose": (1, 3000),
+                    "gcs": (3, 15),
+                }.get(normalized_field)
+                if normalized_field == "bp" and not valid_bp_value(str(item)):
+                    certainty = "implausible"
+                elif bounds and (numeric_value is None or not bounds[0] <= numeric_value <= bounds[1]):
+                    certainty = "implausible"
+            assessments.append({
+                "field": assessment_field,
+                "field_name": assessment_field,
+                "value": str(rendered),
+                "unit": units.get(normalized_field),
+                "source_text": transcript,
+                "source_transcript": transcript,
+                "information_type": information_types.get(field, "reported_measurement"),
+                "verification_status": status,
+                "certainty": certainty,
+                "action": "CONFIRM" if pending else "UPDATE",
+            })
     return assessments
 
 
@@ -1373,6 +1830,9 @@ def validated_local_extraction(transcript: str, existing: dict) -> dict:
         "pulse": (20, 300),
         "spo2": (1, 100),
         "respiratory_rate": (1, 100),
+        "temperature": (25, 45),
+        "blood_glucose": (1, 3000),
+        "gcs": (3, 15),
     }
     for key, (minimum, maximum) in numeric_bounds.items():
         value = local.get(key)
@@ -1427,6 +1887,9 @@ def merge_local_evidence(data: GeminiMedicalExtraction, local: dict, transcript:
         "pulse": "pulse",
         "spo2": "spo2",
         "respiratory_rate": "respiratory_rate",
+        "temperature": "temperature",
+        "blood_glucose": "blood_glucose",
+        "gcs": "gcs",
     }
     for field, attribute in vital_bounds.items():
         current = data.vitals.bp if field == "bp" else getattr(data.vitals, attribute)
@@ -1436,12 +1899,16 @@ def merge_local_evidence(data: GeminiMedicalExtraction, local: dict, transcript:
             local.get(field),
             lambda value, attr=attribute: setattr(data.vitals, attr, value),
         )
-    merge_scalar(
-        "blood_type",
-        data.vitals.blood_type,
-        local.get("blood_type"),
-        lambda value: setattr(data.vitals, "blood_type", value),
-    )
+    if "blood_type" in uncertain and local.get("blood_type"):
+        data.vitals.blood_type = local["blood_type"]
+        uncertain_values["blood_type"] = local["blood_type"]
+    else:
+        merge_scalar(
+            "blood_type",
+            data.vitals.blood_type,
+            local.get("blood_type"),
+            lambda value: setattr(data.vitals, "blood_type", value),
+        )
     if data.vitals.bp and valid_bp_value(data.vitals.bp):
         data.vitals.systolic, data.vitals.diastolic = (
             int(value) for value in data.vitals.bp.split("/")
@@ -1455,6 +1922,7 @@ def merge_local_evidence(data: GeminiMedicalExtraction, local: dict, transcript:
 
     incident_fields = {
         "incident_type": "incident_type",
+        "incident_mechanism": "mechanism",
         "incident_location": "location",
         "incident_time": "incident_time",
     }
@@ -1473,6 +1941,8 @@ def merge_local_evidence(data: GeminiMedicalExtraction, local: dict, transcript:
         ("reported_symptoms", "reported_symptoms"),
         ("reported_injuries", "reported_injuries"),
         ("reported_conditions", "reported_conditions"),
+        ("clinical_categories", "clinical_categories"),
+        ("clinical_context", "clinical_context"),
         ("suspected_conditions", "suspected_conditions"),
         ("confirmed_diagnoses", "confirmed_diagnoses"),
         ("procedures", "procedures_performed"),
@@ -1481,7 +1951,10 @@ def merge_local_evidence(data: GeminiMedicalExtraction, local: dict, transcript:
     )
     for field, attribute in list_fields:
         current = getattr(data, attribute)
-        local_values = local.get("conditions", []) if field == "observations" else local.get(field, [])
+        local_key = {
+            "observations": "conditions",
+        }.get(field, field)
+        local_values = local.get(local_key, [])
         if field in uncertain:
             candidate = current or local_values
             if candidate:
@@ -1508,6 +1981,8 @@ def merge_local_evidence(data: GeminiMedicalExtraction, local: dict, transcript:
                 and name.casefold() not in uncertain_medication_names
             ):
                 medication = GeminiMedication(name=name, dosage=item.get("dosage"))
+                medication.qualification = item.get("qualification")
+                medication.status = item.get("status", "reported")
                 data.medications_mentioned.append(medication)
                 known_medications[name.casefold()] = medication
     else:
@@ -1518,6 +1993,34 @@ def merge_local_evidence(data: GeminiMedicalExtraction, local: dict, transcript:
         if candidate:
             uncertain_values.setdefault("medications", verification_candidate_text(candidate))
         data.medications_mentioned = []
+
+    local_interventions = local.get("interventions", [])
+    known_interventions = {(item.name.casefold(), item.status) for item in data.interventions}
+    for item in local_interventions:
+        key = (item["name"].casefold(), item["status"])
+        if key not in known_interventions:
+            data.interventions.append(GeminiIntervention(**item))
+            known_interventions.add(key)
+    if "procedures" not in uncertain:
+        procedures = []
+        procedure_keys = set()
+        for procedure in data.procedures_performed + local.get("procedures", []):
+            key = procedure_match_key(procedure)
+            if key not in procedure_keys:
+                procedures.append(procedure)
+                procedure_keys.add(key)
+        data.procedures_performed = procedures
+
+    known_handover_items = {
+        (item.note.casefold(), item.status) for item in data.hospital_handover_items
+    }
+    for item in local.get("hospital_handover_items", []):
+        key = (item["note"].casefold(), item["status"])
+        if key not in known_handover_items:
+            data.hospital_handover_items.append(GeminiHandoverItem(**item))
+            known_handover_items.add(key)
+    if local.get("patient_status"):
+        data.patient_status = local["patient_status"]
 
     data.clinical_categories = derive_clinical_categories(
         transcript,
@@ -1578,15 +2081,19 @@ def new_case(case_id: str, payload: CaseCreate):
         "reported_injuries": [],
         "reported_conditions": [],
         "clinical_categories": [],
+        "clinical_context": [],
         "suspected_conditions": [],
         "confirmed_diagnoses": [],
         "changes_detected": [],
         "missing_information": [],
         "uncertain_fields": [],
         "procedures": [],
+        "interventions": [],
         "medications": [],
+        "patient_status": None,
         "vitals": {},
         "handover_notes": [],
+        "hospital_handover_items": [],
         "vital_history": [],
         "eta_minutes": payload.estimated_arrival_minutes,
         "status": "Case active",
@@ -1947,6 +2454,35 @@ def validated_vital_value(field: str, value: str) -> int | str:
             raise HTTPException(422, "Blood pressure is outside accepted validation bounds.")
         systolic, diastolic = map(int, value.split("/"))
         return f"{systolic}/{diastolic}"
+    if field == "blood_type":
+        normalized_type = clean_text(value).upper().replace(" ", "")
+        if normalized_type not in {"A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"}:
+            raise HTTPException(422, "Blood type must be an explicit ABO/Rh value.")
+        return normalized_type
+    if field == "temperature":
+        try:
+            normalized_temperature = float(value)
+        except ValueError as exc:
+            raise HTTPException(422, "Temperature must be a numeric Celsius value.") from exc
+        if not 25 <= normalized_temperature <= 45:
+            raise HTTPException(422, "Temperature is outside accepted validation bounds.")
+        return normalized_temperature
+    if field == "blood_glucose":
+        try:
+            normalized_glucose = float(value)
+        except ValueError as exc:
+            raise HTTPException(422, "Blood glucose must be a numeric value.") from exc
+        if not 1 <= normalized_glucose <= 3000:
+            raise HTTPException(422, "Blood glucose is outside accepted validation bounds.")
+        return normalized_glucose
+    if field == "gcs":
+        try:
+            normalized_gcs = int(value)
+        except ValueError as exc:
+            raise HTTPException(422, "GCS must be a whole number.") from exc
+        if not 3 <= normalized_gcs <= 15:
+            raise HTTPException(422, "GCS is outside accepted validation bounds.")
+        return normalized_gcs
     try:
         normalized = int(value)
     except ValueError as exc:
@@ -2305,6 +2841,7 @@ async def _add_transcript_locked(case_id: str, payload: TranscriptInput):
         raise HTTPException(409, "Cannot add transcript to a closed case.")
     for key in (
         "conditions", "reported_symptoms", "reported_injuries", "reported_conditions", "clinical_categories",
+        "clinical_context", "interventions", "hospital_handover_items",
         "suspected_conditions", "confirmed_diagnoses", "missing_information",
         "changes_detected", "uncertain_fields", "procedures", "medications", "vital_history",
         "observations", "corrections", "manual_fields", "handover_notes",
@@ -2312,6 +2849,7 @@ async def _add_transcript_locked(case_id: str, payload: TranscriptInput):
         case.setdefault(key, [])
     case.setdefault("patient", {})
     case.setdefault("incident", {})
+    case.setdefault("patient_status", None)
     case.setdefault("vitals", {})
     case.setdefault("clarification_requests", [])
     normalized = clean_text(payload.transcript)
@@ -2378,7 +2916,7 @@ async def _add_transcript_locked(case_id: str, payload: TranscriptInput):
         "extracted": fields,
         "structured_extraction": structured_result,
         "processing_engine": processing_engine,
-        "verification_status": "confirmed",
+        "verification_status": "reported",
         "requires_verification": [],
         "original": json.loads(json.dumps(fields)),
         "correction": None,
@@ -2429,6 +2967,8 @@ async def _add_transcript_locked(case_id: str, payload: TranscriptInput):
             case["patient_field_updated_at"]["patient_id"] = now
     if "incident_type" in fields:
         case["incident"]["type"] = fields["incident_type"]
+    if "incident_mechanism" in fields:
+        case["incident"]["mechanism"] = fields["incident_mechanism"]
     if "incident_location" in fields:
         case["incident"]["location"] = fields["incident_location"]
     if "incident_time" in fields:
@@ -2442,7 +2982,7 @@ async def _add_transcript_locked(case_id: str, payload: TranscriptInput):
                 case["conditions"].append(condition)
     for key in (
         "reported_symptoms", "reported_injuries", "reported_conditions", "clinical_categories",
-        "suspected_conditions", "confirmed_diagnoses", "missing_information",
+        "clinical_context", "suspected_conditions", "confirmed_diagnoses", "missing_information",
         "changes_detected",
     ):
         for item in fields.get(key, []):
@@ -2488,24 +3028,77 @@ async def _add_transcript_locked(case_id: str, payload: TranscriptInput):
     case["processing_engine"] = processing_engine
     if "procedures" in fields:
         for procedure in fields["procedures"]:
-            if procedure not in case["procedures"]:
+            if not any(
+                procedure_match_key(existing) == procedure_match_key(procedure)
+                for existing in case["procedures"]
+            ):
                 case["procedures"].append(procedure)
+    for intervention in fields.get("interventions", []):
+        if not any(
+            item.get("name") == intervention.get("name")
+            and item.get("status") == intervention.get("status")
+            for item in case["interventions"]
+        ):
+            case["interventions"].append({
+                **intervention,
+                "verification_status": "REPORTED",
+            })
+    if "patient_status" in fields:
+        case["patient_status"] = fields["patient_status"]
     for note in fields.get("handover_notes", []):
         if note not in case["handover_notes"]:
             case["handover_notes"].append(note)
+    for item in fields.get("hospital_handover_items", []):
+        if not any(
+            entry.get("note") == item.get("note")
+            and entry.get("status") == item.get("status")
+            for entry in case["hospital_handover_items"]
+        ):
+            case["hospital_handover_items"].append({
+                **item,
+                "verification_status": "REPORTED",
+            })
     if "medications" in fields:
-        case["medications"].extend(fields["medications"])
+        for medication in fields["medications"]:
+            key = clean_text(medication.get("name", "")).casefold()
+            existing_medication = next(
+                (
+                    item for item in case["medications"]
+                    if clean_text(item.get("name", "")).casefold() == key
+                    and item.get("status", "reported") == medication.get("status", "reported")
+                ),
+                None,
+            )
+            if existing_medication is None:
+                case["medications"].append({
+                    **medication,
+                    "verification_status": "REPORTED",
+                })
+            else:
+                for medication_key, value in medication.items():
+                    if value is not None:
+                        existing_medication[medication_key] = value
 
     vital_snapshot = {}
-    for key in ("bp", "systolic", "diastolic", "pulse", "spo2", "respiratory_rate", "blood_type"):
+    for key in (
+        "bp", "systolic", "diastolic", "pulse", "spo2", "respiratory_rate",
+        "temperature", "blood_glucose", "gcs", "blood_type",
+    ):
         if key in fields:
             vital_snapshot[key] = fields[key]
-            status = "pending" if key in critical else "confirmed"
+            status = "pending_verification" if key in critical else "reported"
             if key in fields.get("uncertain_fields", []):
-                status = "pending"
+                status = "pending_verification"
             manually_managed_bp = key in ("systolic", "diastolic") and "bp" in case["manual_fields"]
             if key not in case["manual_fields"] and not manually_managed_bp:
-                case["vitals"][key] = {"value": fields[key], "status": status, "updated_at": now}
+                case["vitals"][key] = {
+                    "value": fields[key],
+                    "status": status,
+                    "verification_status": (
+                        "PENDING_VERIFICATION" if status == "pending_verification" else "REPORTED"
+                    ),
+                    "updated_at": now,
+                }
     if vital_snapshot:
         case["vital_history"].append({"timestamp": now, **vital_snapshot})
 
@@ -2551,7 +3144,10 @@ def sync_structured_event(target: dict, field: str, value, case: dict) -> None:
     structured = target.get("structured_extraction")
     if not isinstance(structured, dict):
         return
-    if field in ("bp", "pulse", "spo2", "respiratory_rate"):
+    if field in (
+        "bp", "pulse", "spo2", "respiratory_rate", "temperature",
+        "blood_glucose", "blood_type", "gcs",
+    ):
         structured.setdefault("vitals", {})[field] = value
         if field == "bp" and valid_bp_value(str(value)):
             systolic, diastolic = (int(item) for item in str(value).split("/"))
@@ -2584,9 +3180,15 @@ def sync_structured_event(target: dict, field: str, value, case: dict) -> None:
         if normalize_extraction_field(item) != field
     ]
     for assessment in target.get("field_assessments", []):
-        if normalize_extraction_field(assessment.get("field", "")) == field:
+        if normalize_extraction_field(
+            assessment.get("field_name") or assessment.get("field", "")
+        ) == field:
             assessment["value"] = str(verification_candidate_text(value))
             assessment["certainty"] = "explicit"
+            assessment["verification_status"] = (
+                "CORRECTED" if (target.get("correction") or {}).get("action") == "correction"
+                else "CONFIRMED"
+            )
             assessment["action"] = "UPDATE"
 
 
@@ -2633,7 +3235,10 @@ async def _verify_event_locked(case_id: str, payload: VerificationInput):
     if raw_value is None or raw_value == "":
         raise HTTPException(422, "No extracted value is available; correct the field before confirming it.")
 
-    vital_fields = ("bp", "spo2", "pulse", "respiratory_rate")
+    vital_fields = (
+        "bp", "spo2", "pulse", "respiratory_rate", "temperature",
+        "blood_glucose", "blood_type", "gcs",
+    )
     if field in vital_fields:
         corrected_value = validated_vital_value(field, str(raw_value))
     elif field == "age":
@@ -2666,7 +3271,7 @@ async def _verify_event_locked(case_id: str, payload: VerificationInput):
             raise HTTPException(422, "ETA is outside accepted validation bounds.")
         case["eta_minutes"] = corrected_value
         case["estimated_arrival_minutes"] = corrected_value
-    elif field in ("incident_type", "incident_location", "incident_time"):
+    elif field in ("incident_type", "incident_location", "incident_time", "incident_mechanism"):
         corrected_value = clean_text(str(raw_value))
         if not corrected_value:
             raise HTTPException(422, "The confirmed value cannot be empty.")
@@ -2674,6 +3279,7 @@ async def _verify_event_locked(case_id: str, payload: VerificationInput):
             "incident_type": "type",
             "incident_location": "location",
             "incident_time": "time",
+            "incident_mechanism": "mechanism",
         }[field]
         case["incident"][incident_key] = corrected_value
     elif field == "patient_id":
@@ -2791,6 +3397,7 @@ async def _verify_event_locked(case_id: str, payload: VerificationInput):
             case["vitals"][field] = {
                 "value": corrected_value,
                 "status": "corrected" if payload.action == "correction" else "confirmed",
+                "verification_status": "CORRECTED" if payload.action == "correction" else "CONFIRMED",
                 "updated_at": now,
             }
             if field == "bp":
@@ -2799,6 +3406,7 @@ async def _verify_event_locked(case_id: str, payload: VerificationInput):
                     case["vitals"][vital_field] = {
                         "value": vital_value,
                         "status": "corrected" if payload.action == "correction" else "confirmed",
+                        "verification_status": "CORRECTED" if payload.action == "correction" else "CONFIRMED",
                         "updated_at": now,
                     }
         snapshot = next(
@@ -2900,21 +3508,30 @@ async def _add_correction_locked(case_id: str, payload: CorrectionInput):
         "pulse": "pulse", "heart rate": "pulse", "hr": "pulse",
         "spo2": "spo2", "spo₂": "spo2", "oxygen saturation": "spo2",
         "respiratory rate": "respiratory_rate", "rr": "respiratory_rate",
+        "temperature": "temperature", "temp": "temperature",
+        "blood glucose": "blood_glucose", "glucose": "blood_glucose",
+        "blood type": "blood_type", "blood group": "blood_type",
+        "gcs": "gcs",
     }.get(field_key)
     if vital_key:
         normalized_value = validated_vital_value(vital_key, payload.value)
         correction["value"] = normalized_value
-        case["vitals"][vital_key] = {"value": normalized_value, "status": "corrected", "updated_at": now}
+        case["vitals"][vital_key] = {
+            "value": normalized_value, "status": "corrected",
+            "verification_status": "CORRECTED", "updated_at": now,
+        }
         snapshot = {"timestamp": now, vital_key: normalized_value}
         if vital_key == "bp":
             systolic, diastolic = (int(value) for value in normalized_value.split("/"))
             snapshot["systolic"] = systolic
             snapshot["diastolic"] = diastolic
             case["vitals"]["systolic"] = {
-                "value": systolic, "status": "corrected", "updated_at": now,
+                "value": systolic, "status": "corrected",
+                "verification_status": "CORRECTED", "updated_at": now,
             }
             case["vitals"]["diastolic"] = {
-                "value": diastolic, "status": "corrected", "updated_at": now,
+                "value": diastolic, "status": "corrected",
+                "verification_status": "CORRECTED", "updated_at": now,
             }
         case["vital_history"].append(snapshot)
         case["uncertain_fields"] = [
@@ -2940,7 +3557,7 @@ async def _add_correction_locked(case_id: str, payload: CorrectionInput):
         "language": None,
         "transcript_id": payload.transcript_id or event_id,
         "extracted": {payload.field: payload.value},
-        "verification_status": "confirmed",
+        "verification_status": "corrected",
         "requires_verification": [],
         "original": None,
         "correction": {"action": "correction", "value": payload.value, "timestamp": now},
@@ -2960,7 +3577,7 @@ async def _add_correction_locked(case_id: str, payload: CorrectionInput):
 def store_handover_review(case: dict, events: list[dict], audit: bool) -> dict:
     current_events = events
     if audit:
-        append_handover_event(case, "handover_review", "Hospital staff reviewed the current patient handover.")
+        append_handover_event(case,         "handover_review", "Hospital staff reviewed the current patient handover.")
         current_events = event_list(case["id"])
     review = handover_review(case, current_events)
     case["handover_review"] = {

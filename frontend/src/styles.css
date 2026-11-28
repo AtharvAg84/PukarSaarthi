@@ -65,6 +65,10 @@ main { grid-column:2; min-width:0; }
 .engine-indicator.gemini{color:#74d4bd}
 .brand span{font-size:16px}
 .report-section{min-width:0}
+.patient-status-banner{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border:1px solid #efb4ae;border-radius:9px;background:#fff0ee;color:#a33d34}
+.patient-status-banner span{font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.04em}
+.patient-status-banner strong{font:800 16px "Manrope"}
+@media(max-width:720px){.patient-status-banner{align-items:flex-start;flex-direction:column;gap:5px}}
 @media(max-width:900px){.ambulance-status-row{grid-template-columns:1fr 1.5fr 1fr 100px 16px;gap:8px}.ambulance-number strong{font-size:13px}}
 .overview-actions{display:flex;align-items:center;gap:12px}
 .closed-cases-card{margin-top:16px}
