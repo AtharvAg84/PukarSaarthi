@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -842,10 +843,32 @@ def test_negated_medical_statements_are_not_promoted_to_report_facts():
 def test_health_endpoint_starts_without_gemini_key(monkeypatch, tmp_path):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     client = make_client(tmp_path)
-    health = client.get("/api/health")
+    health = client.get("/health")
     assert health.status_code == 200
     assert health.json()["gemini_configured"] is False
     assert health.json()["medical_engine"] == "local_fallback"
+    assert client.get("/api/health").json() == health.json()
+
+
+def test_database_path_creates_configured_parent_directory(monkeypatch, tmp_path):
+    from app.main import app
+
+    database = tmp_path / "persistent" / "pulselink.db"
+    monkeypatch.setenv("DATABASE_PATH", str(database))
+    client = TestClient(app)
+    created = client.post("/api/cases", json={"ambulance_id": "AMB-DATABASE-PATH"})
+    assert created.status_code == 200
+    assert database.is_file()
+
+
+def test_websocket_allows_configured_frontend_origin_and_rejects_other_origins(tmp_path):
+    client = make_client(tmp_path)
+    with client.websocket_connect("/ws", headers={"origin": "http://localhost:5173"}):
+        pass
+    with pytest.raises(WebSocketDisconnect) as disconnected:
+        with client.websocket_connect("/ws", headers={"origin": "https://unexpected.example"}):
+            pass
+    assert disconnected.value.code == 1008
 
 
 @pytest.mark.parametrize("failure", ["timeout", "rate_limit", "invalid_response"])

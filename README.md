@@ -43,6 +43,30 @@ docker compose down
 
 The named `pukarsaarthi_data` volume preserves SQLite data between restarts. To remove the database as well, use `docker compose down --volumes`.
 
+## Railway deployment
+
+Create two Railway services from this repository and select the Dockerfile builder for each:
+
+1. **Backend service:** set the root directory to `/backend`; Railway will use `backend/Dockerfile`.
+2. **Frontend service:** set the root directory to `/frontend`; Railway will use `frontend/Dockerfile`.
+3. Generate a public domain for each service. Set the frontend's `VITE_API_BASE_URL` to the backend's HTTPS origin (origin only, without `/api`).
+4. Add a Railway volume to the backend mounted at `/app/data`. Set `DATABASE_PATH=/app/data/pulselink.db`.
+5. Set backend `ALLOWED_ORIGINS` to the frontend's exact HTTPS origin. Do not use `*`.
+
+The backend Docker command binds to `0.0.0.0` and uses Railway's injected `PORT` (falling back to `8000` for local use). The frontend Nginx template listens on the injected `PORT` (default `80`), and the image exposes port `80` for local Compose. Set `GEMINI_API_KEY` only on the backend; leaving it unset enables local extraction fallback.
+
+Configure these service variables in Railway (replace the example origins with the domains Railway generates; do not add the examples verbatim):
+
+| Service | Variable | Value |
+|---|---|---|
+| Backend | `DATABASE_PATH` | `/app/data/pulselink.db` |
+| Backend | `ALLOWED_ORIGINS` | `https://<your-frontend-domain>` |
+| Backend | `GEMINI_API_KEY` | Your Gemini key (optional; backend only) |
+| Backend | `GEMINI_MODEL` | `gemini-2.5-flash` (optional) |
+| Frontend | `VITE_API_BASE_URL` | `https://<your-backend-domain>` |
+
+`PORT` is supplied by Railway and should not be manually set. The frontend URL is a Vite build-time variable, so set it on the frontend service before its deployment/build. Add the Railway volume before relying on SQLite persistence. Configure domains and variables before the first deployment; this repository does not hardcode Railway-generated hostnames.
+
 ## Local development
 
 Start the backend in one PowerShell terminal:
@@ -128,7 +152,7 @@ The ambulance console requests permission through the browser Geolocation API an
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/health` | Backend and configured extraction-engine status |
+| `GET` | `/health`, `/api/health` | Backend and configured extraction-engine status |
 | `POST` | `/api/cases` | Create an ambulance patient case |
 | `GET` | `/api/cases` | List cases for the hospital dashboard |
 | `GET` | `/api/cases/{case_id}` | Get one case and its event history |

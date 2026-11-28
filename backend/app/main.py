@@ -18,7 +18,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 def database_path() -> Path:
-    return Path(os.getenv("DATABASE_PATH", "/app/data/ambulance.db"))
+    return Path(os.getenv("DATABASE_PATH", "/app/data/pulselink.db"))
+
+
+def configured_allowed_origins() -> list[str]:
+    configured = os.getenv("ALLOWED_ORIGINS")
+    if configured is None:
+        return [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+        ]
+    origins = [origin.strip().rstrip("/") for origin in configured.split(",") if origin.strip()]
+    if "*" in origins:
+        raise ValueError("ALLOWED_ORIGINS must list explicit origins; wildcard CORS is not supported.")
+    return origins
 
 
 def utc_now() -> str:
@@ -80,8 +95,8 @@ init_db()
 app = FastAPI(title="PukarSaarthi Handover API", version="1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=configured_allowed_origins(),
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1661,6 +1676,7 @@ def validated_vital_value(field: str, value: str) -> int | str:
     return normalized
 
 
+@app.get("/health")
 @app.get("/api/health")
 def health():
     configured = bool(os.getenv("GEMINI_API_KEY", "").strip())
@@ -2793,6 +2809,10 @@ async def acknowledge(case_id: str):
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    origin = ws.headers.get("origin")
+    if origin and origin.rstrip("/") not in configured_allowed_origins():
+        await ws.close(code=1008, reason="Origin not allowed")
+        return
     await manager.connect(ws)
     try:
         while True:

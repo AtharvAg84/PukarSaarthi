@@ -2,9 +2,10 @@ services:
   backend:
     build: ./backend
     environment:
-      DATABASE_PATH: /app/data/ambulance.db
+      DATABASE_PATH: /app/data/pulselink.db
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
       HOSPITAL_LATITUDE: ${HOSPITAL_LATITUDE:-}
       HOSPITAL_LONGITUDE: ${HOSPITAL_LONGITUDE:-}
       AVERAGE_TRAVEL_SPEED_KMH: ${AVERAGE_TRAVEL_SPEED_KMH:-30}
@@ -14,7 +15,10 @@ services:
       - "8000"
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
     ports:
       - "8080:80"
     depends_on:

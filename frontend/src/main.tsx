@@ -50,7 +50,7 @@ type EventRow = {
   extracted: Record<string, unknown>; correction?: { action: string; value: string; timestamp: string };
 };
 
-const API = "";
+const API = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
 async function api(path: string, options?: RequestInit) {
   const res = await fetch(`${API}${path}`, {
     headers: { "Content-Type": "application/json", ...(options?.headers || {}) },
@@ -116,10 +116,14 @@ function App() {
         setConnected(true);
       }).catch(() => setConnected(false));
     }, 3000);
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const websocketBase = new URL(API || window.location.origin);
+    websocketBase.protocol = websocketBase.protocol === "https:" ? "wss:" : "ws:";
+    websocketBase.pathname = "/ws";
+    websocketBase.search = "";
+    websocketBase.hash = "";
     let socket: WebSocket | null = null;
     try {
-      socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      socket = new WebSocket(websocketBase);
       socket.onopen = () => setConnected(true);
       socket.onmessage = (message) => {
         const update = JSON.parse(message.data);
