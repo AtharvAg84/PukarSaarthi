@@ -137,13 +137,3 @@ pytest -q
 ```
 
 The current backend tests cover case creation, extraction, vital history, verification and correction, acknowledgement, demo-case isolation, missing pediatric BP, and reset behavior.
-
-## Known limitations
-
-- Docker Compose must be validated on a machine with Docker Desktop installed and running.
-- Wispr integration is desktop text insertion with an explicit submit step, not a direct API connection.
-- Browser speech recognition is browser-dependent and may not be available in every browser or deployment context.
-- Hindi, Tamil, code-switching, accents, and medical-vocabulary accuracy are not validated to a clinical standard.
-- Extraction is rule-based and supports only a limited set of phrases and medical entities.
-- SQLite and the current realtime manager are intended for a single-instance prototype, not a production multi-server deployment.
-- The prototype has no authentication or production patient-data security controls; use synthetic data only.

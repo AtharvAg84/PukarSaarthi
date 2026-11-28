@@ -1,0 +1,120 @@
+Idea
+
+What was asked
+Describe a voice-first product idea for people in India. Say who has the problem, where and how often it hurts, and why speaking is the main way people would use your product.
+
+What your idea should cover
+The problem. One specific problem people in India face, for example paying an electricity bill or booking a clinic visit.
+Who has it, where and how often. The people who face it, the setting, and how often it hurts.
+The voice-first product. What people say to it and what it does, step by step.
+Why voice comes first. Why speaking is the main way people would use it, not a feature added on top.
+
+In India, critical time is often lost when paramedics arrive at a hospital and must verbally relay a patient's condition, injuries, vital signs, medications, and treatment history to doctors and nurses. Important details can be missed or delayed while the medical team is focused on saving the patient. This affects patients in road accidents, cardiac emergencies, strokes, and other critical situations.
+
+The problem is experienced by paramedics, emergency doctors, and nurses during ambulance transfers across India, particularly in busy hospitals and emergency departments. It can occur during every emergency ambulance journey, making it a recurring challenge for healthcare professionals. Even a short delay in communicating essential medical information can affect how quickly the hospital prepares for the patient's arrival. 
+
+Our product is a voice-first ambulance handover assistant that converts conversations between paramedics and medical professionals into a structured, continuously updated medical report.
+
+While treating a patient, paramedics can simply speak naturally, saying things like, "Patient's blood pressure is dropping. Oxygen saturation is 88%, and we have administered oxygen." The system transcribes the conversation, identifies medical terminology, extracts vital signs, medications, procedures, and timestamps, and organizes them into the hospital's medical report format.
+
+As new information is spoken, the report updates in real time and becomes available to the receiving hospital. Doctors and nurses can review the patient's condition, prepare the emergency room, arrange necessary equipment, and anticipate treatment needs before the ambulance arrives. Medical professionals can correct the report, and the system preserves timestamps and clinical verification rather than inventing missing information or treating uncertain observations as confirmed diagnoses. 
+
+Voice is the primary interaction method because paramedics cannot afford to stop treating a patient to type or navigate a screen. Their hands and attention are needed for patient care, and the information is already being communicated verbally during treatment. By capturing these conversations, the product turns an existing activity into useful structured medical documentation without adding another task to an emergency. The goal is to reduce handover delays, preserve critical information, and help hospitals begin treatment sooner. 
+
+
+
+
+Prompt
+
+What was asked
+Write the prompt you would give an AI app builder to create a working prototype of your idea: the users, the voice flow step by step, what it says back, and how it handles noise, accents and mixed languages.
+
+What your prompt should cover
+Your users. Who they are, and the languages and accents they speak in.
+The voice flow, step by step. What people say at each step, and what the product says or shows back.
+When things go wrong. Noise, accents, mixed languages and misheard input, and what the product does in each case.
+Enough detail to build. Specific enough that two builders would produce nearly the same prototype.
+
+Build a working prototype of a voice-first ambulance handover assistant for emergency healthcare in India.
+
+1. Users: 
+
+The primary users are paramedics and emergency medical technicians working in ambulances, including Basic Life Support (BLS), Advanced Life Support (ALS), and mobile ICU vehicles. Secondary users are emergency doctors, doctors, and nurses at the receiving hospital. 
+
+Users may speak Hindi, English, or Tamil, including regional accents and combinations of these languages. They may use medical abbreviations and English medical terminology within Hindi or Tamil sentences. 
+
+The prototype should work on a mobile phone or tablet inside an ambulance, with a simple hospital dashboard for receiving and reviewing reports.
+
+2. Voice Flow:
+
+Create the following step-by-step workflow:
+
+Step 1. Start a patient record. 
+
+The paramedic taps "Start New Patient" and says, "We have a 19-year-old male road accident patient." The assistant responds, "New patient record started. I have recorded a 19-year-old male accident patient. Please provide the incident details." Display the patient record and begin capturing the conversation.
+
+Step 2. Capture the incident and condition. 
+
+The paramedic says, "Accident occurred at 10:15 am. Patient has a neck injury and active bleeding." The assistant extracts the incident time, injury, and bleeding status and displays them in the report. It responds, "Incident time 10:15 am, neck injury and active bleeding recorded. Is that correct?" The paramedic can say "yes" or "correct" to confirm or state a correction.
+
+Step 3. Record vital signs and treatment. 
+
+The paramedic says, "Blood pressure is 90/60, pulse 110, oxygen saturation 92%, oxygen administered." The assistant records the values, treatment, and timestamp. It responds, "Vital signs and oxygen administration recorded. Please provide any medication or changes in condition."
+
+Step 4. Handle changes during transit. 
+
+The paramedic says, "Patient's blood pressure has dropped to 80/50. Severe bleeding continues." The assistant updates the latest vital signs, preserves the previous readings, and records the new observations with timestamps. It responds, "Updated blood pressure and bleeding status recorded."
+
+Step 5. Send the report to the hospital. 
+
+The paramedic says, "We are 5 minutes away from the hospital." The assistant responds, "Estimated arrival in 5 minutes. The report is ready for hospital review." Display a continuously updated report on the hospital dashboard containing patient details, incident information, injuries, vital signs, medications, procedures, and a chronological timeline. Allow hospital staff to review, correct, and acknowledge the report. Show the latest updates and clearly distinguish confirmed information from unconfirmed observations.
+
+3. Handling errors in difficult conditions:
+
+- Ambulance noise: Use noise suppression and speech diction. If speech is unclear say, "I couldn't hear that clearly. Please repeat the last observation." Never silently discard unclear information.
+
+- Accents: Support Hindi, English, and Tamil speech with regional pronunciation variations. Use medical vocabulary recognition and context to improve transcription. Do not guess a value based on context.
+
+- Mixed languages: Recognize code-switching within a sentence, such as "patient ka BP 90 over 60 hai." Preserve the original language while extracting standardized medical fields.
+
+- Misheard input: Repeat critical values for confirmation. For example, "I heard oxygen saturation as 82%. Is that correct?" Accept yes,  no,  or a corrected value.
+
+- Uncertain information: Mark unclear fields as unconfirmed. Never invent missing vital signs, medical doses, or diagnosis.
+
+- Network failure: Continue capturing information locally and display a connection warning. Synchronize pending updates when connectivity returns.
+
+4. Prototype Requirements:
+
+Build a mobile voice interface with a large microphone control, listening indicator, live transcription, and patient report. Include a hospital dashboard with patient records, latest vital signs, timestamps, and an acknowledgement button.
+
+Use simulated patient data and a mock hospital connection. If live speech recognition is unavailable, provide a simulated voice input. Input mode that accepts typed or prerecorded example phrases.
+
+The prototype must demonstrate the complete workflow from an ambulance patient registration through live report updates to hospital acknowledgement. Keep the interface simple enough to use for emergencies and never allow the AI to independently diagnose or recommend treatment.
+
+
+
+Impact
+
+What was asked
+Describe the impact if your idea worked: who benefits and roughly how many, what changes for them, how you'd know it worked, and the main risk.
+
+What your answer should cover
+Who benefits. The people whose day changes, and roughly how many.
+What changes. What changes for them compared with how they manage today.
+How you'd know it worked. A measurable signal, ideally with a target.
+The main risk. The biggest risk or limit, stated honestly.
+
+If our voice-first ambulance handover assistant works, its primary beneficiaries will be patients experiencing medical emergencies, as well as paramedics, emergency doctors, and nurses involved in their care. It could benefit patients across India, particularly those requiring emergency transfers from road accidents, cardiac emergencies, strokes, and severe injuries. The number of beneficiaries would depend on how many ambulances and hospitals adopt the system. Every participating ambulance journey could potentially benefit a patient and the medical team receiving them.
+
+Today, paramedics often need to communicate patient details verbally upon arrival at the hospital, while doctors and nurses must listen, ask questions, and document the information before proceeding. Our product would begin creating a structured medical report during the ambulance journey itself. Vital signs, injuries, medications, procedures, and changes in the patient's condition could be recorded and shared with the receiving hospital in real time.
+
+This would allow doctors and nurses to review the patient's condition before arrival, prepare the emergency room, arrange necessary equipment, and reduce the need to reconstruct the patient's medical history after arrival. Paramedics could spend less time repeating information and more time focusing on patient care. More importantly, patients could benefit from a faster better-informed handover.
+
+We would measure success through a pilot involving ambulances and receiving hospitals. Our initial target would be to reduce the median time between ambulance arrival and completion of clinical handover by at least 30% compared with the existing process. We would also measure:
+- report completeness
+- transcription accuracy for critical medical information
+- the percentage of reports available before arrival
+- the number of corrections required by clinicians
+We would aim for at least 95% accuracy in capturing critical fields, with every uncertain value clearly flagged for verification.
+
+The main risk is that inaccurate speech recognition, especially in noisy ambulances or when medical professionals use different languages and accents, could introduce incorrect clinical information. A wrong medication dose or vital sign could be dangerous. Therefore, the system must never invent missing information, must request confirmation of critical values, and must allow clinicians to review and correct reports. The product should support clinical communication, not replace medical judgment. 
