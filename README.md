@@ -115,6 +115,8 @@ The local extractor is intentionally limited and is not a substitute for clinica
 Set the receiving hospital coordinates in the root `.env` file:
 
 ```dotenv
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-2.5-flash
 HOSPITAL_LATITUDE=
 HOSPITAL_LONGITUDE=
 AVERAGE_TRAVEL_SPEED_KMH=30

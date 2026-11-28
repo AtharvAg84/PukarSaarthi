@@ -24,8 +24,9 @@ type HandoverReview = {
 };
 type PatientCase = {
   id: string; ambulance_id: string; ambulance_type: string; destination: string;
+  revision?: number;
   paramedic_name?: string; estimated_distance_km?: number; estimated_arrival_minutes?: number;
-  patient: { age?: number; gender?: string; patient_id?: string };
+  patient: { name?: string; age?: number; gender?: string; patient_id?: string };
   incident: { type?: string; location?: string; time?: string };
   observations: { timestamp: string; text: string; status: string }[];
   conditions: string[]; procedures: string[]; medications: { name: string; dosage?: string }[];
@@ -45,6 +46,7 @@ type PatientCase = {
 type EventRow = {
   id: string; timestamp: string; source_transcript: string; verification_status: string; event_type?: string;
   requires_verification: { field: string; value: string | number | null; status: string }[];
+  field_assessments?: { field: string; value: string; unit?: string; source_text: string; certainty: string; action: string }[];
   extracted: Record<string, unknown>; correction?: { action: string; value: string; timestamp: string };
 };
 
@@ -56,6 +58,26 @@ async function api(path: string, options?: RequestInit) {
   });
   if (!res.ok) throw new Error((await res.json()).detail || "Request failed");
   return res.json();
+}
+
+function mergeCaseSnapshots(current: PatientCase[], incoming: PatientCase[]) {
+  const latest = new Map(current.map((item) => [item.id, item]));
+  for (const candidate of incoming) {
+    const existing = latest.get(candidate.id);
+    if (!existing) {
+      latest.set(candidate.id, candidate);
+      continue;
+    }
+    const oldRevision = existing.revision ?? 0;
+    const newRevision = candidate.revision ?? 0;
+    if (
+      newRevision > oldRevision
+      || (newRevision === oldRevision && candidate.updated_at >= existing.updated_at)
+    ) {
+      latest.set(candidate.id, candidate);
+    }
+  }
+  return [...latest.values()].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 }
 
 function Pipeline({ stage }: { stage: string }) {
@@ -86,10 +108,13 @@ function App() {
   const [resettingDemo, setResettingDemo] = useState(false);
 
   useEffect(() => {
-    api("/api/cases").then(setCases).catch(() => setConnected(false));
+    api("/api/cases").then((data) => setCases((current) => mergeCaseSnapshots(current, data))).catch(() => setConnected(false));
     api("/api/health").then((health) => setProcessingEngine(health.medical_engine)).catch(() => setProcessingEngine("unknown"));
     const timer = window.setInterval(() => {
-      api("/api/cases").then((data) => { setCases(data); setConnected(true); }).catch(() => setConnected(false));
+      api("/api/cases").then((data) => {
+        setCases((current) => mergeCaseSnapshots(current, data));
+        setConnected(true);
+      }).catch(() => setConnected(false));
     }, 3000);
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     let socket: WebSocket | null = null;
@@ -99,14 +124,9 @@ function App() {
       socket.onmessage = (message) => {
         const update = JSON.parse(message.data);
         if (update.case) {
-          setCases((current) => {
-            const others = current.filter((item) => item.id !== update.case.id);
-            return [update.case, ...others].sort((a, b) =>
-              b.updated_at.localeCompare(a.updated_at),
-            );
-          });
+          setCases((current) => mergeCaseSnapshots(current, [update.case]));
         }
-        if (update.cases) setCases(update.cases);
+        if (update.cases) setCases((current) => mergeCaseSnapshots(current, update.cases));
       };
       socket.onclose = () => setConnected(false);
       socket.onerror = () => setConnected(false);
@@ -121,7 +141,7 @@ function App() {
 
   async function refreshCases() {
     const data = await api("/api/cases");
-    setCases(data);
+    setCases((current) => mergeCaseSnapshots(current, data));
   }
 
   async function resetDemoCases() {
@@ -242,7 +262,7 @@ function Overview({ cases, setView, setSelectedId, onResetDemo, onReopen, recove
               return (
                 <button className="ambulance-status-row" key={c.id} onClick={() => { setSelectedId(c.id); setView("hospital"); }}>
                   <div className="ambulance-number"><Ambulance /><strong>{c.ambulance_id}</strong><span>{c.ambulance_type}</span></div>
-                  <div className="ambulance-patient"><p className="label">Patient · {c.patient.patient_id || "Not provided"}</p><strong>{caseSummary(c)}</strong><small>{c.patient.age ? `${c.patient.age}y ${c.patient.gender || ""}` : "Demographics not provided"}</small><div className="condition-tags">{support.map((tag) => <span key={tag}>{tag}</span>)}</div></div>
+                  <div className="ambulance-patient"><p className="label">Patient · {c.patient.patient_id || "Not provided"}</p><strong>{caseSummary(c)}</strong><small>{c.patient.name ? `${c.patient.name} · ` : ""}{c.patient.age != null ? `${c.patient.age}y ${c.patient.gender || ""}` : "Demographics not provided"}</small><div className="condition-tags">{support.map((tag) => <span key={tag}>{tag}</span>)}</div></div>
                   <div className="ambulance-meta"><p><span>Paramedic</span><b>{c.paramedic_name || "Not recorded"}</b></p><p><span>Status</span><b className="enroute-status">{c.status || "Status not recorded"}</b></p></div>
                   <div className="ambulance-eta"><strong>{c.estimated_distance_km == null ? "—" : `${c.estimated_distance_km} km`}</strong><span>{c.estimated_distance_km == null ? distanceLabel(c) : "Approx. straight-line distance"}</span><strong>{c.eta_minutes ?? c.estimated_arrival_minutes ?? "—"}{c.eta_minutes != null || c.estimated_arrival_minutes != null ? " min" : ""}</strong><span>Estimated arrival</span>{c.ambulance_location && <small>{new Date(c.ambulance_location.last_location_update).toLocaleTimeString()}</small>}</div>
                   <ChevronRight />
@@ -293,11 +313,13 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
   const [dictationText, setDictationText] = useState("");
   const [processing, setProcessing] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [verifyingKeys, setVerifyingKeys] = useState<string[]>([]);
+  const verifyingKeysRef = useRef(new Set<string>());
   const [locationMessage, setLocationMessage] = useState("");
   const [locationTracking, setLocationTracking] = useState(false);
   const [newCaseMode, setNewCaseMode] = useState(false);
   const [replyingToId, setReplyingToId] = useState("");
-  const [registration, setRegistration] = useState({ ambulance_id: "", ambulance_type: "ALS", destination: "", paramedic_name: "", patient_id: "" });
+  const [registration, setRegistration] = useState({ ambulance_id: "", ambulance_type: "ALS", patient_name: "", destination: "", paramedic_name: "", patient_id: "" });
   const debounceRef = useRef<number | null>(null);
   const processedDraftRef = useRef("");
   const wisprSubmittedRef = useRef("");
@@ -335,6 +357,7 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
     try {
       const c = await api("/api/cases", { method: "POST", body: JSON.stringify({
         ambulance_id: registration.ambulance_id,
+        patient_name: registration.patient_name.trim() || null,
         paramedic_name: registration.paramedic_name.trim() || null,
         patient_id: registration.patient_id.trim() || null,
         ambulance_type: registration.ambulance_type,
@@ -342,7 +365,7 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
       }) });
       setSelectedId(c.id);
       setNewCaseMode(false);
-      setRegistration({ ambulance_id: "", ambulance_type: "ALS", destination: "", paramedic_name: "", patient_id: "" });
+      setRegistration({ ambulance_id: "", ambulance_type: "ALS", patient_name: "", destination: "", paramedic_name: "", patient_id: "" });
       await refresh();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not create the patient case.");
@@ -511,16 +534,24 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
 
   async function verify(eventId: string, field: string, value: string | number, correction = false) {
     if (!selected) return;
-    const corrected = correction ? window.prompt(`Correct ${field}`, String(value)) : String(value);
-    if (corrected == null) return;
-    setActionError("");
+    const caseId = selected.id;
+    const key = `${caseId}:${eventId}:${field}`;
+    if (verifyingKeysRef.current.has(key)) return;
+    verifyingKeysRef.current.add(key);
+    setVerifyingKeys((current) => [...current, key]);
     try {
-      await api(`/api/cases/${selected.id}/verify`, { method: "POST", body: JSON.stringify({
+      const corrected = correction ? window.prompt(`Correct ${field}`, String(value)) : String(value);
+      if (corrected == null) return;
+      setActionError("");
+      await api(`/api/cases/${caseId}/verify`, { method: "POST", body: JSON.stringify({
         event_id: eventId, field, confirmed_value: String(corrected), action: correction ? "correction" : "confirm",
       }) });
       await refresh();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not verify this field.");
+    } finally {
+      verifyingKeysRef.current.delete(key);
+      setVerifyingKeys((current) => current.filter((item) => item !== key));
     }
   }
 
@@ -534,6 +565,7 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
               <div className="start-icon"><Ambulance /></div><p className="eyebrow">Ambulance registration</p><h2>Start patient handover</h2>
               <label className="registration-field">Ambulance number<input value={registration.ambulance_id} onChange={(event) => setRegistration({ ...registration, ambulance_id: event.target.value })} placeholder="e.g. TN-XX-1234" /></label>
               <label className="registration-field">Ambulance type<select value={registration.ambulance_type} onChange={(event) => setRegistration({ ...registration, ambulance_type: event.target.value })}><option>ALS</option><option>BLS</option><option>Mobile ICU</option><option>Neonatal / Pediatric</option></select></label>
+              <label className="registration-field">Patient name <span>Optional</span><input value={registration.patient_name} onChange={(event) => setRegistration({ ...registration, patient_name: event.target.value })} placeholder="Can be captured by voice" /></label>
               <label className="registration-field">Destination hospital <span>Optional</span><input value={registration.destination} onChange={(event) => setRegistration({ ...registration, destination: event.target.value })} placeholder="Receiving hospital" /></label>
               <label className="registration-field">Paramedic name <span>Optional</span><input value={registration.paramedic_name} onChange={(event) => setRegistration({ ...registration, paramedic_name: event.target.value })} placeholder="Not required to start" /></label>
               <label className="registration-field">Patient ID <span>Optional</span><input value={registration.patient_id} onChange={(event) => setRegistration({ ...registration, patient_id: event.target.value })} placeholder="Can be captured later" /></label>
@@ -575,13 +607,13 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
         {selected && (
           <div className="right-column">
             <section className="card patient-card">
-              <div className="card-heading"><div><p className="eyebrow">Current patient · {caseSummary(selected)}</p><h2>{selected.patient.age ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details pending"}</h2></div><span className="case-badge">{selected.id}</span></div>
+              <div className="card-heading"><div><p className="eyebrow">Current patient · {caseSummary(selected)}</p><h2>{selected.patient.name || (selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details pending")}</h2><p>{selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : ""}{selected.patient.patient_id ? ` · ID ${selected.patient.patient_id}` : ""}</p></div><span className="case-badge">{selected.id}</span></div>
               <div className="patient-meta"><span><Ambulance /> {selected.ambulance_id}</span><span><UserRound /> {selected.ambulance_type}</span><span><Hospital /> {selected.destination || "Hospital not provided"}</span></div>
               <Pipeline stage={selected.pipeline_stage} />
             </section>
             <VitalsCard c={selected} refresh={refresh} />
             <ReportCard c={selected} />
-            <VerificationCard c={selected} verify={verify} />
+            <VerificationCard c={selected} verify={verify} isVerifying={(eventId, field) => verifyingKeys.includes(`${selected.id}:${eventId}:${field}`)} />
             <TimelineCard c={selected} />
           </div>
         )}
@@ -607,7 +639,7 @@ function VitalsCard({ c, refresh }: { c: PatientCase; refresh?: () => Promise<vo
   }
   return <section className="card vitals-card"><div className="card-heading"><div><p className="eyebrow">Latest vitals</p><h3>Live measurements</h3></div><Activity /></div><div className="vital-grid">{vitals.map(([key, label, unit]) => {
     const vital = c.vitals[key];
-    return <button type="button" className="vital" key={key} onClick={() => editVital(key, label, vital?.value)} title={`Manually edit ${label}`}><p>{label}</p><strong>{vital?.value ?? "--"} <small>{unit}</small></strong><span className={vital?.status === "confirmed" ? "confirmed" : "pending"}>{vital?.status || "Not recorded"}</span></button>;
+    return <button type="button" className="vital" key={key} onClick={() => editVital(key, label, vital?.value)} title={`Manually edit ${label}`}><p>{label}</p><strong>{vital?.value ?? "--"} <small>{unit}</small></strong><span className={vital?.status === "confirmed" || vital?.status === "corrected" ? "confirmed" : "pending"}>{vital?.status || "Not recorded"}</span></button>;
   })}</div></section>;
 }
 
@@ -631,14 +663,17 @@ function ReportSection({ title, text, detail }: { title: string; text: string; d
   return <div className="report-section"><p>{title}</p><strong>{text}</strong>{detail && <small>{detail}</small>}</div>;
 }
 
-function VerificationCard({ c, verify }: { c: PatientCase; verify: (eventId: string, field: string, value: string | number, correction?: boolean) => Promise<void> }) {
+function VerificationCard({ c, verify, isVerifying }: { c: PatientCase; verify: (eventId: string, field: string, value: string | number, correction?: boolean) => Promise<void>; isVerifying: (eventId: string, field: string) => boolean }) {
   const pending = (c.events || []).flatMap(e => e.requires_verification.map(v => ({ event: e, ...v }))).filter(v => v.status === "pending" || v.status === "uncertain");
   if (!pending.length) return null;
-  return <section className="card verification-card"><div className="card-heading"><div><p className="eyebrow">Clinical verification</p><h3>{pending.length} field{pending.length > 1 ? "s" : ""} need confirmation</h3></div><CircleAlert /></div>{pending.map((item) => <div className="verify-row" key={`${item.event.id}-${item.field}`}><div><p>Verify <b>{item.field}</b></p><strong>{item.value ?? "Value unclear — correct before confirming"}</strong><small className="verification-source">Transcript: {item.event.source_transcript}</small></div><div><button className="secondary" onClick={() => verify(item.event.id, item.field, item.value ?? "", true)}>Correct</button><button className="confirm" disabled={item.value == null} onClick={() => verify(item.event.id, item.field, item.value!)}><Check /> Confirm</button></div></div>)}</section>;
+  return <section className="card verification-card"><div className="card-heading"><div><p className="eyebrow">Clinical verification</p><h3>{pending.length} field{pending.length > 1 ? "s" : ""} need confirmation</h3></div><CircleAlert /></div>{pending.map((item) => {
+    const busy = isVerifying(item.event.id, item.field);
+    return <div className="verify-row" key={`${item.event.id}-${item.field}`}><div><p>Verify <b>{item.field}</b></p><strong>{item.value ?? "Value unclear — correct before confirming"}</strong><small className="verification-source">Transcript: {item.event.source_transcript}</small></div><div><button className="secondary" disabled={busy} onClick={() => void verify(item.event.id, item.field, item.value ?? "", true)}>{busy ? "Saving…" : "Correct"}</button><button className="confirm" disabled={busy || item.value == null} onClick={() => void verify(item.event.id, item.field, item.value!)}><Check /> {busy ? "Saving…" : "Confirm"}</button></div></div>;
+  })}</section>;
 }
 
 function TimelineCard({ c }: { c: PatientCase }) {
-  return <section className="card timeline-card"><div className="card-heading"><div><p className="eyebrow">Chronological record</p><h3>Event timeline</h3></div><Radio /></div><div className="timeline">{c.observations.length ? [...c.observations].reverse().map((observation, i) => <div className="timeline-item" key={`${observation.timestamp}-${i}`}><span /><div><time>{new Date(observation.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time><p>{observation.text}</p><b className={observation.status === "confirmed" ? "green-text" : observation.status === "superseded" ? "muted-text" : "amber-text"}>{observation.status === "confirmed" ? "Confirmed" : observation.status === "superseded" ? "Superseded by newer reading" : "Pending verification"}</b></div></div>) : <p className="placeholder">No events recorded yet.</p>}</div></section>;
+  return <section className="card timeline-card"><div className="card-heading"><div><p className="eyebrow">Chronological record</p><h3>Event timeline</h3></div><Radio /></div><div className="timeline">{c.observations.length ? [...c.observations].reverse().map((observation, i) => <div className="timeline-item" key={`${observation.timestamp}-${i}`}><span /><div><time>{new Date(observation.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time><p>{observation.text}</p><b className={observation.status === "confirmed" || observation.status === "corrected" ? "green-text" : observation.status === "superseded" || observation.status === "ignored" ? "muted-text" : "amber-text"}>{observation.status === "confirmed" ? "Confirmed" : observation.status === "corrected" ? "Corrected after verification" : observation.status === "superseded" ? "Superseded by newer reading" : observation.status === "ignored" ? "No supported field update" : "Pending verification"}</b></div></div>) : <p className="placeholder">No events recorded yet.</p>}</div></section>;
 }
 
 function HandoverReviewPanel({ review, current, requests, loading, error, onRequest, onResolve }: {
@@ -780,7 +815,7 @@ function HospitalDashboard({ cases, selected, setSelectedId, refresh }: { cases:
           </button>)}
         </aside>
         {selected ? <div className="hospital-report">
-          <section className="card hospital-summary"><div><p className="eyebrow">Incoming patient · {selected.ambulance_id}</p><h2>{selected.patient.age ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details not provided"}</h2><p>Patient ID: {selected.patient.patient_id || "Not provided"} · {caseSummary(selected)}</p><p>Paramedic: {selected.paramedic_name || "Not provided"} · Status: {selected.status || "Not provided"}</p></div><div className="eta"><p>ETA</p><strong>{selected.eta_minutes ?? selected.estimated_arrival_minutes ?? "Not available"}{selected.eta_minutes != null || selected.estimated_arrival_minutes != null ? " min" : ""}</strong><p>{distanceLabel(selected)}</p></div></section>
+          <section className="card hospital-summary"><div><p className="eyebrow">Incoming patient · {selected.ambulance_id}</p><h2>{selected.patient.name || (selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details not provided")}</h2><p>{selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"} · ` : ""}Patient ID: {selected.patient.patient_id || "Not provided"} · {caseSummary(selected)}</p><p>Paramedic: {selected.paramedic_name || "Not provided"} · Status: {selected.status || "Not provided"}</p></div><div className="eta"><p>ETA</p><strong>{selected.eta_minutes ?? selected.estimated_arrival_minutes ?? "Not available"}{selected.eta_minutes != null || selected.estimated_arrival_minutes != null ? " min" : ""}</strong><p>{distanceLabel(selected)}</p></div></section>
           <VitalsCard c={selected} refresh={refresh} />
           <ReportCard c={selected} />
           <HandoverReviewPanel
