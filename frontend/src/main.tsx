@@ -26,14 +26,15 @@ type PatientCase = {
   id: string; ambulance_id: string; ambulance_type: string; destination: string;
   revision?: number;
   paramedic_name?: string; estimated_distance_km?: number; estimated_arrival_minutes?: number;
-  patient: { name?: string; age?: number; gender?: string; patient_id?: string };
+  patient: { name?: string; age?: number; gender?: string; patient_id?: string; external_identifier?: string };
   incident: { type?: string; location?: string; time?: string };
   observations: { timestamp: string; text: string; status: string }[];
   conditions: string[]; procedures: string[]; medications: { name: string; dosage?: string }[];
-  reported_symptoms: string[]; reported_injuries: string[]; clinical_categories: string[];
+  reported_symptoms: string[]; reported_injuries: string[]; reported_conditions: string[]; clinical_categories: string[];
   suspected_conditions: string[]; confirmed_diagnoses: string[]; missing_information: string[];
   uncertain_fields: string[];
   vitals: Record<string, Vital>; vital_history: Record<string, string | number>[] & { timestamp: string }[];
+  handover_notes: string[];
   eta_minutes?: number; status: string; handover_status: string; acknowledged_at?: string;
   ambulance_location?: { latitude: number; longitude: number; last_location_update: string; estimate_type: string };
   location_status?: string; closed_at?: string; processing_engine: string;
@@ -248,7 +249,7 @@ function Overview({ cases, setView, setSelectedId, onResetDemo, onReopen, recove
       <Topbar title="Control Overview" subtitle="Emergency network status" />
       <div className="content">
         <div className="metric-grid">
-          <Metric icon={<Ambulance />} label="Active ambulances" value={String(activeCases.length)} tone="blue" />
+          <Metric icon={<Ambulance />} label="Active ambulances" value={String(new Set(activeCases.map((item) => item.ambulance_id)).size)} tone="blue" />
           <Metric icon={<Siren />} label="Incoming cases" value={String(activeCases.filter(c => c.handover_status !== "Acknowledged").length)} tone="orange" />
           <Metric icon={<ClipboardCheck />} label="Acknowledged" value={String(activeCases.filter(c => c.handover_status === "Acknowledged").length)} tone="green" />
           <Metric icon={<CircleAlert />} label="Need verification" value={String(activeCases.reduce((n, c) => n + (c.events || []).filter(e => e.verification_status === "pending_verification").length, 0))} tone="red" />
@@ -399,8 +400,12 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
             clarification_request_id: clarificationRequestId || null,
           }),
         });
+        if (result.identity_action === "new_case_created" && result.case?.id) {
+          setSelectedId(result.case.id);
+          setActionError("A separate patient case was created because the reported demographics did not match the previous patient.");
+        }
         setProcessingEngine(result.processing_engine || result.case?.processing_engine || "local_fallback");
-        setActionError("");
+        if (result.identity_action !== "new_case_created") setActionError("");
         if (clarificationRequestId) setReplyingToId("");
         await refresh();
       } catch (error) {
@@ -611,7 +616,7 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
         {selected && (
           <div className="right-column">
             <section className="card patient-card">
-              <div className="card-heading"><div><p className="eyebrow">Current patient · {caseSummary(selected)}</p><h2>{selected.patient.name || (selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details pending")}</h2><p>{selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : ""}{selected.patient.patient_id ? ` · ID ${selected.patient.patient_id}` : ""}</p></div><span className="case-badge">{selected.id}</span></div>
+              <div className="card-heading"><div><p className="eyebrow">Current patient · {caseSummary(selected)}</p><h2>{selected.patient.name || (selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details pending")}</h2><p>{selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : ""}{selected.patient.patient_id ? ` · Patient ID ${selected.patient.patient_id}` : ""}{selected.patient.external_identifier ? ` · External ID ${selected.patient.external_identifier}` : ""}</p></div><span className="case-badge">{selected.id}</span></div>
               <div className="patient-meta"><span><Ambulance /> {selected.ambulance_id}</span><span><UserRound /> {selected.ambulance_type}</span><span><Hospital /> {selected.destination || "Hospital not provided"}</span></div>
               <Pipeline stage={selected.pipeline_stage} />
             </section>
@@ -628,10 +633,13 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
 
 function VitalsCard({ c, refresh }: { c: PatientCase; refresh?: () => Promise<void> }) {
   const vitals = [
-    ["bp", "Blood pressure", "mmHg"],
-    ["pulse", "Pulse", "bpm"],
-    ["spo2", "SpO₂", "%"],
-    ["respiratory_rate", "Resp. rate", "/min"],
+    { key: "bp", label: "Blood pressure", unit: "mmHg", editable: true },
+    { key: "systolic", label: "Systolic", unit: "mmHg", editable: false },
+    { key: "diastolic", label: "Diastolic", unit: "mmHg", editable: false },
+    { key: "pulse", label: "Pulse", unit: "bpm", editable: true },
+    { key: "spo2", label: "SpO₂", unit: "%", editable: true },
+    { key: "respiratory_rate", label: "Resp. rate", unit: "/min", editable: true },
+    { key: "blood_type", label: "Blood type", unit: "", editable: false },
   ] as const;
   async function editVital(key: string, label: string, current: string | number | undefined) {
     const value = window.prompt(`Manual correction — ${label}`, current == null ? "" : String(current));
@@ -641,9 +649,13 @@ function VitalsCard({ c, refresh }: { c: PatientCase; refresh?: () => Promise<vo
     }) });
     await refresh?.();
   }
-  return <section className="card vitals-card"><div className="card-heading"><div><p className="eyebrow">Latest vitals</p><h3>Live measurements</h3></div><Activity /></div><div className="vital-grid">{vitals.map(([key, label, unit]) => {
+  return <section className="card vitals-card"><div className="card-heading"><div><p className="eyebrow">Latest vitals</p><h3>Live measurements</h3></div><Activity /></div><div className="vital-grid">{vitals.map(({ key, label, unit, editable }) => {
     const vital = c.vitals[key];
-    return <button type="button" className="vital" key={key} onClick={() => editVital(key, label, vital?.value)} title={`Manually edit ${label}`}><p>{label}</p><strong>{vital?.value ?? "--"} <small>{unit}</small></strong><span className={vital?.status === "confirmed" || vital?.status === "corrected" ? "confirmed" : "pending"}>{vital?.status || "Not recorded"}</span></button>;
+    const value = vital?.value ?? (key === "blood_type" ? "Not recorded" : "--");
+    const content = <><p>{label}</p><strong>{value} {vital?.value != null && unit && <small>{unit}</small>}</strong><span className={vital?.status === "confirmed" || vital?.status === "corrected" ? "confirmed" : "pending"}>{vital?.status || "Not recorded"}</span></>;
+    return editable
+      ? <button type="button" className="vital" key={key} onClick={() => editVital(key, label, vital?.value)} title={`Manually edit ${label}`}>{content}</button>
+      : <div className="vital" key={key}>{content}</div>;
   })}</div></section>;
 }
 
@@ -654,11 +666,13 @@ function ReportCard({ c }: { c: PatientCase }) {
       <ReportSection title="Clinical category" text={c.clinical_categories?.join(", ") || "Not categorized"} detail="Derived from reported information; not a diagnosis" />
       <ReportSection title="Reported symptoms" text={c.reported_symptoms?.join(", ") || "None recorded"} />
       <ReportSection title="Reported injuries" text={c.reported_injuries?.join(", ") || "None recorded"} />
+      <ReportSection title="Reported conditions" text={c.reported_conditions?.join(", ") || "None recorded"} />
       <ReportSection title="Explicitly stated suspected conditions" text={c.suspected_conditions?.join(", ") || "None reported"} />
       <ReportSection title="Diagnosis stated in transcript" text={c.confirmed_diagnoses?.join(", ") || "None reported"} detail="Not independently verified by a clinician" />
       <ReportSection title="Observations" text={c.conditions.length ? c.conditions.join(", ") : "No observations yet"} />
       <ReportSection title="Procedures" text={c.procedures.length ? c.procedures.join(", ") : "None recorded"} />
       <ReportSection title="Medications" text={c.medications.length ? c.medications.map(m => `${m.name}${m.dosage ? ` ${m.dosage}` : ""}`).join(", ") : "None recorded"} />
+      <ReportSection title="Hospital handover notes" text={c.handover_notes?.join("; ") || "None recorded"} />
       {c.uncertain_details && Object.keys(c.uncertain_details).length > 0 && <ReportSection title="Other verified details" text={Object.entries(c.uncertain_details).map(([field, value]) => `${field.replace(/_/g, " ")}: ${value}`).join("; ")} />}
     </div>
   </section>;
@@ -806,6 +820,7 @@ function HospitalDashboard({ cases, selected, setSelectedId, refresh }: { cases:
             <div className="case-row-detail">
               <h3>{c.ambulance_id}</h3>
               <p>Patient ID: {c.patient.patient_id || "Not provided"}</p>
+              <p>Case ID: {c.id}</p>
               <p>{c.patient.age ? `${c.patient.age}-year-old ${c.patient.gender || "patient"}` : "Patient details not provided"}</p>
               <p className="case-summary-text">{caseSummary(c)}</p>
               <p>Paramedic: {c.paramedic_name || "Not provided"}</p>
@@ -819,7 +834,7 @@ function HospitalDashboard({ cases, selected, setSelectedId, refresh }: { cases:
           </button>)}
         </aside>
         {selected ? <div className="hospital-report">
-          <section className="card hospital-summary"><div><p className="eyebrow">Incoming patient · {selected.ambulance_id}</p><h2>{selected.patient.name || (selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details not provided")}</h2><p>{selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"} · ` : ""}Patient ID: {selected.patient.patient_id || "Not provided"} · {caseSummary(selected)}</p><p>Paramedic: {selected.paramedic_name || "Not provided"} · Status: {selected.status || "Not provided"}</p></div><div className="eta"><p>ETA</p><strong>{selected.eta_minutes ?? selected.estimated_arrival_minutes ?? "Not available"}{selected.eta_minutes != null || selected.estimated_arrival_minutes != null ? " min" : ""}</strong><p>{distanceLabel(selected)}</p></div></section>
+          <section className="card hospital-summary"><div><p className="eyebrow">Incoming patient · {selected.ambulance_id}</p><h2>{selected.patient.name || (selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"}` : "Patient details not provided")}</h2><p>{selected.patient.age != null ? `${selected.patient.age}-year-old ${selected.patient.gender || "patient"} · ` : ""}Patient ID: {selected.patient.patient_id || "Not provided"}{selected.patient.external_identifier ? ` · External ID: ${selected.patient.external_identifier}` : ""} · {caseSummary(selected)}</p><p>Case ID: {selected.id} · Paramedic: {selected.paramedic_name || "Not provided"} · Status: {selected.status || "Not provided"}</p></div><div className="eta"><p>ETA</p><strong>{selected.eta_minutes ?? selected.estimated_arrival_minutes ?? "Not available"}{selected.eta_minutes != null || selected.estimated_arrival_minutes != null ? " min" : ""}</strong><p>{distanceLabel(selected)}</p></div></section>
           <VitalsCard c={selected} refresh={refresh} />
           <ReportCard c={selected} />
           <HandoverReviewPanel

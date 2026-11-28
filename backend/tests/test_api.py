@@ -3,6 +3,7 @@ import os
 import sys
 import importlib
 import json
+import sqlite3
 import time
 from urllib.error import HTTPError
 from pathlib import Path
@@ -95,14 +96,17 @@ def test_clear_voice_updates_write_patient_fields_without_verification(monkeypat
         f"/api/cases/{case['id']}/transcript",
         json={"transcript": "Patient is 89 years old adult male.", "source": "wispr"},
     ).json()
+    assert next_update["identity_action"] == "new_case_created"
     assert next_update["case"]["patient"]["age"] == 89
     assert next_update["case"]["patient"]["gender"] == "Male"
-    assert next_update["case"]["vitals"]["bp"]["value"] == "80/60"
-    assert next_update["case"]["reported_symptoms"] == ["headache", "blood in urine"]
+    assert "bp" not in next_update["case"]["vitals"]
+    assert next_update["case"]["reported_symptoms"] == []
     persisted = client.get(f"/api/cases/{case['id']}").json()
-    assert persisted["patient"]["age"] == 89
-    assert persisted["patient"]["gender"] == "Male"
-    assert len(persisted["events"]) == 2
+    assert persisted["patient"]["age"] == 26
+    assert persisted["patient"]["gender"] == "Female"
+    assert persisted["vitals"]["bp"]["value"] == "80/60"
+    assert len(persisted["events"]) == 1
+    assert len(client.get("/api/cases").json()) == 2
 
 
 def test_gemini_updates_clear_fields_and_only_queues_implausible_value(monkeypatch, tmp_path):
@@ -291,7 +295,9 @@ def test_voice_patient_name_and_id_map_to_identity_fields(monkeypatch, tmp_path)
         },
     ).json()
     assert result["case"]["patient"]["name"] == "Priya Sharma"
-    assert result["case"]["patient"]["patient_id"] == "PT-104"
+    generated_patient_id = result["case"]["patient"]["patient_id"]
+    assert generated_patient_id.startswith("PL-")
+    assert result["case"]["patient"]["external_identifier"] == "PT-104"
     assert result["event"]["requires_verification"] == []
 
     other = client.post("/api/cases", json={"ambulance_id": "AMB-DUPLICATE-ID"}).json()
@@ -299,7 +305,8 @@ def test_voice_patient_name_and_id_map_to_identity_fields(monkeypatch, tmp_path)
         f"/api/cases/{other['id']}/transcript",
         json={"transcript": "Patient ID is PT-104.", "source": "wispr"},
     ).json()
-    assert duplicate["case"]["patient"]["patient_id"] is None
+    assert duplicate["case"]["patient"]["patient_id"].startswith("PL-")
+    assert duplicate["case"]["patient"].get("external_identifier") is None
     assert duplicate["event"]["requires_verification"] == [
         {"field": "patient_id", "value": "PT-104", "status": "pending"},
     ]
@@ -313,7 +320,8 @@ def test_voice_patient_name_and_id_map_to_identity_fields(monkeypatch, tmp_path)
         },
     )
     assert corrected.status_code == 200
-    assert corrected.json()["patient"]["patient_id"] == "PT-105"
+    assert corrected.json()["patient"]["patient_id"] == duplicate["case"]["patient"]["patient_id"]
+    assert corrected.json()["patient"]["external_identifier"] == "PT-105"
 
 
 def test_unusable_speech_is_recorded_as_ignored_without_field_updates(monkeypatch, tmp_path):
@@ -409,7 +417,7 @@ def test_handover_requires_clarification_and_preserves_vital_history(tmp_path):
     assert any(issue["field"] == "bp" and issue["required"] for issue in review["findings"])
     trend = next(issue for issue in review["findings"] if issue["field"] == "trend:bp")
     assert trend["required"] is False
-    assert any(issue["field"] == "patient_id" and not issue["required"] for issue in review["findings"])
+    assert first["patient"]["patient_id"]
     assert review["can_acknowledge"] is False
 
     request = client.post(f"/api/cases/{first_id}/clarifications", json={
@@ -663,6 +671,13 @@ def test_missing_pediatric_bp_is_not_fabricated_and_manual_correction_persists(t
     assert corrected.status_code == 200
     assert corrected.json()["vitals"]["pulse"]["value"] == 130
     assert corrected.json()["corrections"][0]["source"] == "manual"
+    bp_corrected = client.post(
+        "/api/cases/CASE-PEDIATRIC-03/corrections",
+        json={"field": "Blood pressure", "value": "120/80", "source": "manual"},
+    ).json()
+    assert bp_corrected["vitals"]["bp"]["value"] == "120/80"
+    assert bp_corrected["vitals"]["systolic"]["value"] == 120
+    assert bp_corrected["vitals"]["diastolic"]["value"] == 80
 
 
 def test_local_cardio_extraction_is_evidence_derived_and_keeps_context(tmp_path):
@@ -682,7 +697,8 @@ def test_local_cardio_extraction_is_evidence_derived_and_keeps_context(tmp_path)
     result = response.json()
     assert result["processing_engine"] == "local_fallback"
     assert result["case"]["patient"]["age"] == 58
-    assert result["case"]["patient"]["patient_id"] == "SYNTH-58"
+    assert result["case"]["patient"]["patient_id"].startswith("PL-")
+    assert result["case"]["patient"]["external_identifier"] == "SYNTH-58"
     assert result["case"]["vitals"]["bp"]["value"] == "150/95"
     assert result["case"]["vitals"]["pulse"]["value"] == 118
     assert "chest pain" in result["case"]["reported_symptoms"]
@@ -1295,13 +1311,239 @@ def test_gemini_partial_response_is_supplemented_from_explicit_transcript(monkey
     assert body["case"]["estimated_arrival_minutes"] == 5
     structured = body["event"]["structured_extraction"]
     assert structured["vitals"] == {
-        "bp": "90/40", "pulse": 120, "spo2": 92, "respiratory_rate": 24,
+        "bp": "90/40", "systolic": 90, "diastolic": 40,
+        "pulse": 120, "spo2": 92, "respiratory_rate": 24,
     }
     assert structured["reported_symptoms"] == ["chest pain"]
     assert structured["reported_injuries"] == ["neck injury"]
     persisted = client.get(f"/api/cases/{case['id']}").json()
     assert persisted["events"][0]["extracted"]["bp"] == "90/40"
     assert persisted["events"][0]["structured_extraction"]["vitals"]["spo2"] == 92
+
+
+def test_medical_handover_example_populates_structured_fields_and_explicit_blood_type(monkeypatch, tmp_path):
+    client = make_client(tmp_path)
+    main = importlib.import_module("app.main")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+    transcript = (
+        "Inbound with a 24-year-old male, penetrating abdominal trauma, hypotensive, now in cardiac arrest. "
+        "One shock delivered, CPR in progress. ETA 2 minutes. Have OR prepped and ONG waiting at bay. "
+        "We have a pulse of 140 BPM and a systolic pressure of 120/80."
+    )
+    extracted = {
+        "patient_demographics": {"age": 24, "gender": "male"},
+        "reported_symptoms": [],
+        "reported_injuries": ["Penetrating abdominal trauma"],
+        "reported_conditions": ["Cardiac arrest"],
+        "clinical_categories": ["Cardiac emergency", "Trauma reported"],
+        "suspected_conditions": [],
+        "confirmed_diagnoses": [],
+        "vitals": {"bp": "120/80", "systolic": 120, "diastolic": 80, "pulse": 140},
+        "eta_minutes": 2,
+        "medications_mentioned": [],
+        "procedures_performed": ["Defibrillation (one shock delivered)", "CPR (in progress)"],
+        "observations": ["Hypotension"],
+        "handover_notes": ["OR preparation requested", "ONG waiting at bay"],
+        "incident_details": {"incident_type": "Penetrating abdominal trauma"},
+        "missing_information": [],
+        "uncertain_fields": [],
+        "changes_detected": [],
+        "field_assessments": [],
+    }
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                "candidates": [{
+                    "content": {"parts": [{"text": json.dumps(extracted)}]},
+                }],
+            }).encode()
+
+    monkeypatch.setattr(main, "urlopen", lambda *_args, **_kwargs: FakeResponse())
+    case = client.post("/api/cases", json={"ambulance_id": "AMB-HANDOVER-EXAMPLE"}).json()
+    result = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={"transcript": transcript, "source": "wispr"},
+    )
+    assert result.status_code == 200
+    body = result.json()
+    assert body["processing_engine"] == "gemini"
+    patient_case = body["case"]
+    assert patient_case["patient"]["age"] == 24
+    assert patient_case["patient"]["gender"] == "Male"
+    assert patient_case["incident"]["type"] == "Penetrating abdominal trauma"
+    assert patient_case["clinical_categories"] == ["Cardiac emergency", "Trauma reported"]
+    assert patient_case["reported_injuries"] == ["Penetrating abdominal trauma"]
+    assert patient_case["reported_conditions"] == ["Cardiac arrest"]
+    assert patient_case["conditions"] == ["Hypotension"]
+    assert patient_case["procedures"] == [
+        "Defibrillation (one shock delivered)", "CPR (in progress)",
+    ]
+    assert patient_case["vitals"]["pulse"]["value"] == 140
+    assert patient_case["vitals"]["bp"]["value"] == "120/80"
+    assert patient_case["vitals"]["systolic"]["value"] == 120
+    assert patient_case["vitals"]["diastolic"]["value"] == 80
+    assert "blood_type" not in patient_case["vitals"]
+    assert patient_case["eta_minutes"] == 2
+    assert patient_case["handover_notes"] == ["OR preparation requested", "ONG waiting at bay"]
+    assert patient_case["reported_symptoms"] == []
+    assert patient_case["confirmed_diagnoses"] == []
+    assert patient_case["medications"] == []
+    assert body["event"]["requires_verification"] == []
+    assert client.get(f"/api/cases/{case['id']}").json()["events"][0]["case_id"] == case["id"]
+
+    blood_type = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={"transcript": "Verified blood type is O negative.", "source": "manual"},
+    ).json()
+    assert blood_type["case"]["vitals"]["blood_type"]["value"] == "O-"
+    persisted = client.get(f"/api/cases/{case['id']}").json()
+    assert persisted["vitals"]["blood_type"]["value"] == "O-"
+
+
+def test_conflicting_patient_demographics_create_case_without_merging_history(monkeypatch, tmp_path):
+    client = make_client(tmp_path)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    original = client.post("/api/cases", json={
+        "ambulance_id": "AMB-MH-01", "age": 7, "gender": "Male",
+    }).json()
+    original_id = original["id"]
+    original_patient_id = original["patient"]["patient_id"]
+    previous = client.post(
+        f"/api/cases/{original_id}/transcript",
+        json={"transcript": "Patient has fever.", "source": "manual"},
+    ).json()["case"]
+
+    result = client.post(
+        f"/api/cases/{original_id}/transcript",
+        json={
+            "transcript": (
+                "Inbound with a 24-year-old male, penetrating abdominal trauma, "
+                "hypotensive, now in cardiac arrest."
+            ),
+            "source": "wispr",
+        },
+    )
+    assert result.status_code == 200
+    new_case = result.json()["case"]
+    assert result.json()["identity_action"] == "new_case_created"
+    assert new_case["id"] != original_id
+    assert new_case["patient"]["patient_id"] != original_patient_id
+    assert new_case["patient"]["age"] == 24
+    assert new_case["ambulance_id"] == "AMB-MH-01"
+    assert new_case["identity_parent_case_id"] == original_id
+    persisted_original = client.get(f"/api/cases/{original_id}").json()
+    assert persisted_original["patient"]["age"] == 7
+    assert persisted_original["patient"]["gender"] == "Male"
+    assert persisted_original["reported_symptoms"] == previous["reported_symptoms"]
+    assert len(persisted_original["events"]) == 1
+    cases = client.get("/api/cases").json()
+    ambulance_cases = [item for item in cases if item["ambulance_id"] == "AMB-MH-01"]
+    assert {item["id"] for item in ambulance_cases} == {original_id, new_case["id"]}
+    assert len({item["patient"]["patient_id"] for item in ambulance_cases}) == 2
+    assert len({item["id"] for item in ambulance_cases}) == 2
+
+
+def test_matching_patient_identifier_with_demographic_conflict_requires_clarification(monkeypatch, tmp_path):
+    client = make_client(tmp_path)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    case = client.post("/api/cases", json={
+        "ambulance_id": "AMB-IDENTITY-CLARIFY",
+        "patient_name": "Jordan Lee",
+        "age": 7,
+        "gender": "Male",
+        "patient_id": "PT-SAME",
+    }).json()
+    result = client.post(
+        f"/api/cases/{case['id']}/transcript",
+        json={
+            "transcript": "Patient name is Jordan Lee. Patient is a 24-year-old male.",
+            "source": "manual",
+        },
+    )
+    assert result.status_code == 409
+    assert "No patient data was changed" in result.json()["detail"]
+    persisted = client.get(f"/api/cases/{case['id']}").json()
+    assert persisted["patient"]["age"] == 7
+    assert persisted["patient"]["patient_id"].startswith("PL-")
+    assert persisted["patient"]["external_identifier"] == "PT-SAME"
+    assert persisted["events"] == []
+
+
+def test_legacy_ambulance_assignment_schema_migrates_without_losing_active_cases(monkeypatch, tmp_path):
+    database = tmp_path / "legacy.db"
+    conn = sqlite3.connect(database)
+    conn.executescript("""
+        CREATE TABLE cases (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE events (id TEXT PRIMARY KEY, case_id TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE ambulance_assignments (
+            ambulance_id TEXT PRIMARY KEY,
+            case_id TEXT NOT NULL UNIQUE,
+            assigned_at TEXT NOT NULL
+        );
+    """)
+    legacy_case = {
+        "id": "CASE-LEGACY",
+        "ambulance_id": "AMB-LEGACY",
+        "patient": {"patient_id": "PL-LEGACY"},
+        "updated_at": "2026-01-01T00:00:00+00:00",
+    }
+    conn.execute(
+        "INSERT INTO cases(id,data,updated_at) VALUES(?,?,?)",
+        ("CASE-LEGACY", json.dumps(legacy_case), legacy_case["updated_at"]),
+    )
+    conn.execute(
+        "INSERT INTO ambulance_assignments(ambulance_id,case_id,assigned_at) VALUES(?,?,?)",
+        ("AMB-LEGACY", "CASE-LEGACY", legacy_case["updated_at"]),
+    )
+    unmapped_case = {
+        "id": "CASE-UNMAPPED",
+        "ambulance_id": "AMB-UNMAPPED",
+        "patient": {"patient_id": "PL-UNMAPPED"},
+        "updated_at": "2026-01-02T00:00:00+00:00",
+    }
+    conn.execute(
+        "INSERT INTO cases(id,data,updated_at) VALUES(?,?,?)",
+        ("CASE-UNMAPPED", json.dumps(unmapped_case), unmapped_case["updated_at"]),
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("DATABASE_PATH", str(database))
+    from app.main import app
+
+    client = TestClient(app)
+    assert client.get("/api/cases").status_code == 200
+    conn = sqlite3.connect(database)
+    assignment_columns = conn.execute("PRAGMA table_info(ambulance_assignments)").fetchall()
+    indexes = conn.execute("PRAGMA index_list(ambulance_assignments)").fetchall()
+    unique_index_columns = [
+        [
+            column[2] for column in conn.execute(
+                f"PRAGMA index_info({index[1]})"
+            ).fetchall()
+        ]
+        for index in indexes
+        if index[2]
+    ]
+    retained = conn.execute(
+        "SELECT ambulance_id,case_id FROM ambulance_assignments"
+    ).fetchall()
+    conn.close()
+    assert [(row[1], row[5]) for row in assignment_columns if row[1] == "ambulance_id"] == [
+        ("ambulance_id", 0),
+    ]
+    assert ["ambulance_id"] not in unique_index_columns
+    assert set(retained) == {
+        ("AMB-LEGACY", "CASE-LEGACY"),
+        ("AMB-UNMAPPED", "CASE-UNMAPPED"),
+    }
+    assert client.post("/api/cases", json={"ambulance_id": "AMB-LEGACY"}).status_code == 409
 
 
 def test_gemini_accepts_contextual_upper_lower_blood_pressure(monkeypatch, tmp_path):

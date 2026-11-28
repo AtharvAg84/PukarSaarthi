@@ -99,7 +99,9 @@ Open [http://localhost:5173](http://localhost:5173). Vite proxies `/api` and `/w
 5. In **Hospital**, select the ambulance number and choose **Review handover** before acknowledgement.
 6. If desired, share the ambulance device's location. Allow browser geolocation when prompted; select **Stop location sharing** to end updates.
 
-An ambulance can have only one active case at a time. Close the current case before assigning that ambulance to another patient. Cases and transcripts are scoped by case ID, and patient IDs cannot be reused.
+Every new case receives a unique system-generated Patient ID and Case ID. A supplied or spoken patient identifier is retained separately as an external identifier. Cases and transcripts are scoped by case ID. Normal ambulance registration still prevents accidental duplicate assignments, while a clear demographic conflict in a transcript creates a separate patient case under the same ambulance. If identity signals conflict but do not clearly establish a new patient, the transcript is rejected for clarification without changing either record.
+
+The Live measurements card includes blood type, shown as **Not recorded** until an explicit value is available. Blood pressure readings also populate systolic and diastolic measurements.
 
 ## Closed-case recovery and demo reset
 
@@ -134,7 +136,7 @@ The application records what was provided; these examples are not simulated inpu
 
 Gemini is the primary medical language-understanding engine when a backend API key is configured. It receives a completed utterance and relevant case context, then returns structured JSON. Pydantic validation and transcript-evidence checks run before report updates; explicitly negated findings and diagnoses are not promoted to report facts. The API key remains in the backend environment and is never sent to the frontend. Missing keys, network failures, timeouts, rate limits, and invalid responses fall back to local extraction. The UI identifies the processing engine used for the case.
 
-The local extractor is intentionally limited and is not a substitute for clinical review. Neither Gemini nor local extraction should be treated as a diagnosis or treatment recommendation. Reported symptoms, suspected conditions, and explicitly stated diagnoses are stored as distinct categories.
+The local extractor handles common emergency handover terminology as a fallback and is not a substitute for clinical review. Neither Gemini nor local extraction should be treated as a diagnosis or treatment recommendation. Reported symptoms, reported conditions, observations, suspected conditions, and explicitly stated diagnoses are stored as distinct categories. Procedure and hospital-preparation notes are captured separately, and unknown blood type is never inferred.
 
 ## Location configuration
 
@@ -181,7 +183,7 @@ python -m pip install -r requirements.txt
 pytest -q
 ```
 
-Tests cover case creation, extraction and clinical categorization, vital history and validation, negated/uncertain findings, Gemini success and timeout/rate-limit/invalid-response fallback, concurrent transcript deduplication, SQLite persistence, case-scoped WebSocket updates, ambulance assignment conflicts, location estimates, clarification request/response/resolution, medication conflicts, and acknowledgement blocking.
+Tests cover case creation and generated IDs, medical handover extraction, patient-identity case splitting and clarification, vital history and validation, explicit blood type, negated/uncertain findings, Gemini success and timeout/rate-limit/invalid-response fallback, concurrent transcript deduplication, SQLite persistence and assignment migration, case-scoped WebSocket updates, ambulance assignment conflicts, location estimates, clarification request/response/resolution, medication conflicts, and acknowledgement blocking.
 
 ## Troubleshooting
 
