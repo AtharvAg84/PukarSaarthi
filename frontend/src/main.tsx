@@ -227,7 +227,7 @@ function Topbar({ title, subtitle }: { title: string; subtitle: string }) {
   return (
     <header className="topbar">
       <div><p className="eyebrow">Emergency operations</p><h1>{title}</h1></div>
-      <div className="topbar-right"><span className="status-pill"><Wifi size={14} /> Live sync</span><div className="avatar">AA</div></div>
+      <div className="topbar-right"><span className="status-pill"><Wifi size={14} /> Live sync</span><div className="avatar">J&A</div></div>
     </header>
   );
 }
