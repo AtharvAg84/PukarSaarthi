@@ -2,7 +2,7 @@ services:
   backend:
     build: ./backend
     environment:
-      DATABASE_PATH: /app/data/pulselink.db
+      DATABASE_PATH: /app/data/pukarsaarthi.db
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}

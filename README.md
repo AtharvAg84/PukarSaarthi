@@ -50,7 +50,7 @@ Create two Railway services from this repository and select the Dockerfile build
 1. **Backend service:** set the root directory to `/backend`; Railway will use `backend/Dockerfile`.
 2. **Frontend service:** set the root directory to `/frontend`; Railway will use `frontend/Dockerfile`.
 3. Generate a public domain for each service. Set the frontend's `VITE_API_BASE_URL` to the backend's HTTPS origin (origin only, without `/api`). The frontend calls the backend directly; Nginx serves the SPA and does not proxy API traffic.
-4. Add a Railway volume to the backend mounted at `/app/data`. Set `DATABASE_PATH=/app/data/pulselink.db`.
+4. Add a Railway volume to the backend mounted at `/app/data`. Set `DATABASE_PATH=/app/data/pukarsaarthi.db`. On startup, an existing `/app/data/pulselink.db` is copied into the new database so existing cases are preserved.
 5. Set backend `ALLOWED_ORIGINS` to the frontend's exact HTTPS origin. Do not use `*`.
 
 Use matching listener and domain target ports: set backend `PORT=8000` and its Railway domain target port to `8000`; set frontend `PORT=80` and its domain target port to `80`. The backend binds Uvicorn to `0.0.0.0` and keeps `8000` as its startup fallback. Frontend Nginx explicitly listens on `0.0.0.0:$PORT` (default `80`) and preserves SPA fallback routing. The Docker images expose ports `8000` and `80`, respectively. Set `GEMINI_API_KEY` only on the backend; leaving it unset enables local extraction fallback.
@@ -59,7 +59,7 @@ Configure these service variables in Railway (replace the example origins with t
 
 | Service | Variable | Value |
 |---|---|---|
-| Backend | `DATABASE_PATH` | `/app/data/pulselink.db` |
+| Backend | `DATABASE_PATH` | `/app/data/pukarsaarthi.db` |
 | Backend | `ALLOWED_ORIGINS` | `https://<your-frontend-domain>` |
 | Backend | `PORT` | `8000` (set Railway domain target port to `8000`) |
 | Backend | `GEMINI_API_KEY` | Your Gemini key (optional; backend only) |

@@ -6,6 +6,7 @@ import re
 import sqlite3
 import hashlib
 import math
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +20,31 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 def database_path() -> Path:
-    return Path(os.getenv("DATABASE_PATH", "/app/data/pulselink.db"))
+    path = Path(os.getenv("DATABASE_PATH", "/app/data/pukarsaarthi.db"))
+    legacy_path = path.with_name("pulselink.db")
+    if path.name.casefold() != "pukarsaarthi.db" or path.exists() or not legacy_path.is_file():
+        return path
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    os.close(descriptor)
+    temporary_path = Path(temporary_name)
+    try:
+        source = sqlite3.connect(legacy_path)
+        destination = sqlite3.connect(temporary_path)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+        if not path.exists():
+            os.replace(temporary_path, path)
+            logging.info("Migrated legacy database from %s to %s", legacy_path, path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+    return path
 
 
 def configured_allowed_origins() -> list[str]:

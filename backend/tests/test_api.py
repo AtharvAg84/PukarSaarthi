@@ -867,14 +867,33 @@ def test_health_endpoint_starts_without_gemini_key(monkeypatch, tmp_path):
 
 
 def test_database_path_creates_configured_parent_directory(monkeypatch, tmp_path):
+    database = tmp_path / "persistent" / "pukarsaarthi.db"
+    monkeypatch.setenv("DATABASE_PATH", str(database))
     from app.main import app
 
-    database = tmp_path / "persistent" / "pulselink.db"
-    monkeypatch.setenv("DATABASE_PATH", str(database))
     client = TestClient(app)
     created = client.post("/api/cases", json={"ambulance_id": "AMB-DATABASE-PATH"})
     assert created.status_code == 200
     assert database.is_file()
+
+
+def test_database_path_migrates_existing_pulselink_data(monkeypatch, tmp_path):
+    directory = tmp_path / "persistent"
+    legacy_database = directory / "pulselink.db"
+    database = directory / "pukarsaarthi.db"
+    directory.mkdir()
+    with sqlite3.connect(legacy_database) as connection:
+        connection.execute("CREATE TABLE preserved_data (value TEXT NOT NULL)")
+        connection.execute("INSERT INTO preserved_data(value) VALUES('existing case data')")
+
+    monkeypatch.setenv("DATABASE_PATH", str(database))
+    from app import main
+
+    assert main.database_path() == database
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT value FROM preserved_data").fetchone()[0] == "existing case data"
+    assert legacy_database.is_file()
 
 
 def test_websocket_allows_configured_frontend_origin_and_rejects_other_origins(tmp_path):
