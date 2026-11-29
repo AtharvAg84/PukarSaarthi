@@ -373,14 +373,16 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
     }
     setCreating(true);
     try {
-      const c = await api("/api/cases", { method: "POST", body: JSON.stringify({
-        ambulance_id: registration.ambulance_id,
-        patient_name: registration.patient_name.trim() || null,
-        paramedic_name: registration.paramedic_name.trim() || null,
-        patient_id: registration.patient_id.trim() || null,
-        ambulance_type: registration.ambulance_type,
-        destination: registration.destination.trim() || null,
-      }) });
+      const c = await api("/api/cases", {
+        method: "POST", body: JSON.stringify({
+          ambulance_id: registration.ambulance_id,
+          patient_name: registration.patient_name.trim() || null,
+          paramedic_name: registration.paramedic_name.trim() || null,
+          patient_id: registration.patient_id.trim() || null,
+          ambulance_type: registration.ambulance_type,
+          destination: registration.destination.trim() || null,
+        })
+      });
       setSelectedId(c.id);
       setNewCaseMode(false);
       setRegistration({ ambulance_id: "", ambulance_type: "ALS", patient_name: "", destination: "", paramedic_name: "", patient_id: "" });
@@ -565,9 +567,11 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
       const corrected = correction ? window.prompt(`Correct ${field}`, String(value)) : String(value);
       if (corrected == null) return;
       setActionError("");
-      await api(`/api/cases/${caseId}/verify`, { method: "POST", body: JSON.stringify({
-        event_id: eventId, field, confirmed_value: String(corrected), action: correction ? "correction" : "confirm",
-      }) });
+      await api(`/api/cases/${caseId}/verify`, {
+        method: "POST", body: JSON.stringify({
+          event_id: eventId, field, confirmed_value: String(corrected), action: correction ? "correction" : "confirm",
+        })
+      });
       await refresh();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Could not verify this field.");
@@ -611,7 +615,7 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
                   value={dictationText}
                   onFocus={() => setLiveLine("Transcript field focused. Use your configured Wispr Flow shortcut.")}
                   onChange={(event) => onTranscriptChange(event.target.value)}
-                  placeholder="This field is ready for Wispr Flow dictation. Use the shortcut configured in Wispr Flow (Windows default: Ctrl + Win). If you configured Caps Lock, use it here. PukarSaarthi does not launch or control Wispr."
+                  placeholder="This field is ready for Wispr Flow dictation. Use the shortcut configured in Wispr Flow (Windows default: Ctrl + Win). If you configured Caps Lock, use it here. "
                 />
                 <div className="dictation-actions">
                   <span>{liveLine || "Wispr Flow text processes automatically after a pause"}</span>
@@ -660,9 +664,11 @@ function VitalsCard({ c, refresh }: { c: PatientCase; refresh?: () => Promise<vo
   async function editVital(key: string, label: string, current: string | number | undefined) {
     const value = window.prompt(`Manual correction — ${label}`, current == null ? "" : String(current));
     if (value == null) return;
-    await api(`/api/cases/${c.id}/corrections`, { method: "POST", body: JSON.stringify({
-      field: label, value: value.trim(), note: `Manual edit of ${label}`, source: "manual",
-    }) });
+    await api(`/api/cases/${c.id}/corrections`, {
+      method: "POST", body: JSON.stringify({
+        field: label, value: value.trim(), note: `Manual edit of ${label}`, source: "manual",
+      })
+    });
     await refresh?.();
   }
   return <section className="card vitals-card"><div className="card-heading"><div><p className="eyebrow">Latest vitals</p><h3>Live measurements</h3></div><Activity /></div><div className="vital-grid">{vitals.map(({ key, label, unit, editable }) => {
