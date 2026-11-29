@@ -113,13 +113,17 @@ function App() {
   const [selectedId, setSelectedId] = useState("");
   const [connected, setConnected] = useState(true);
   const [processingEngine, setProcessingEngine] = useState("unknown");
+  const [geminiConfigured, setGeminiConfigured] = useState<boolean | null>(null);
   const [recoveryError, setRecoveryError] = useState("");
   const [reopeningCaseId, setReopeningCaseId] = useState("");
   const [resettingDemo, setResettingDemo] = useState(false);
 
   useEffect(() => {
     api("/api/cases").then((data) => setCases((current) => mergeCaseSnapshots(current, data))).catch(() => setConnected(false));
-    api("/api/health").then((health) => setProcessingEngine(health.medical_engine)).catch(() => setProcessingEngine("unknown"));
+    api("/api/health").then((health) => {
+      setProcessingEngine(health.medical_engine);
+      setGeminiConfigured(health.gemini_configured);
+    }).catch(() => setProcessingEngine("unknown"));
     const timer = window.setInterval(() => {
       api("/api/cases").then((data) => {
         setCases((current) => mergeCaseSnapshots(current, data));
@@ -212,7 +216,7 @@ function App() {
       </aside>
       <main>
         {view === "overview" && <Overview cases={cases} setView={setView} setSelectedId={setSelectedId} onResetDemo={resetDemoCases} onReopen={reopenCase} recoveryError={recoveryError} reopeningCaseId={reopeningCaseId} resettingDemo={resettingDemo} />}
-        {view === "ambulance" && <AmbulanceConsole cases={cases} selected={selected} setSelectedId={setSelectedId} refresh={refreshCases} setProcessingEngine={setProcessingEngine} processingEngine={processingEngine} />}
+        {view === "ambulance" && <AmbulanceConsole cases={cases} selected={selected} setSelectedId={setSelectedId} refresh={refreshCases} setProcessingEngine={setProcessingEngine} processingEngine={processingEngine} geminiConfigured={geminiConfigured} />}
         {view === "hospital" && <HospitalDashboard cases={cases} selected={selected} setSelectedId={setSelectedId} refresh={refreshCases} />}
       </main>
     </div>
@@ -320,7 +324,7 @@ function AmbulanceClarifications({ requests, onReply }: { requests: Clarificatio
   return <section className="card clarification-inbox"><div className="card-heading"><div><p className="eyebrow">Hospital message</p><h3>Clarification requests</h3></div><CircleAlert /></div>{requests.map((request) => <div className="clarification-inbox-row" key={request.id}><div><strong>{request.field}</strong><p>{request.reason}</p>{request.response_transcript && <blockquote>{request.response_transcript}</blockquote>}<span className={`clarification-status ${request.status}`}>{request.status.replace("_", " ")}</span></div>{request.status !== "resolved" && <button className="secondary" onClick={() => onReply(request)}>{request.status === "response_received" ? "Add clarification detail" : "Reply through voice input"}</button>}</div>)}</section>;
 }
 
-function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessingEngine, processingEngine }: { cases: PatientCase[]; selected?: PatientCase; setSelectedId: (id: string) => void; refresh: () => Promise<void>; setProcessingEngine: (engine: string) => void; processingEngine: string }) {
+function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessingEngine, processingEngine, geminiConfigured }: { cases: PatientCase[]; selected?: PatientCase; setSelectedId: (id: string) => void; refresh: () => Promise<void>; setProcessingEngine: (engine: string) => void; processingEngine: string; geminiConfigured: boolean | null }) {
   const [creating, setCreating] = useState(false);
   const [transcript, setTranscript] = useState("");
   const [liveLine, setLiveLine] = useState("");
@@ -599,6 +603,7 @@ function AmbulanceConsole({ cases, selected, setSelectedId, refresh, setProcessi
                 <div className="card-heading voice-card-heading">
                   <div><p className="eyebrow">Wispr Flow handover · {selected.ambulance_id}{replyingToId ? " · Clarification response" : ""}</p><h2>{processing ? "Processing completed speech…" : replyingToId ? "Responding to hospital clarification" : "Ready for Wispr Flow dictation"}</h2><span className={`engine-indicator ${processingEngine === "gemini" ? "gemini" : ""}`}>{processingEngine === "gemini" ? "Gemini structured extraction" : processingEngine === "local_fallback" ? "Local extraction fallback" : "Medical extraction engine"}</span></div>
                 </div>
+                {geminiConfigured === false && <p className="gemini-key-notice" role="status">Please add Gemini API key in the environment. Basic features continue to work locally, but Gemini-powered text parsing requires this key.</p>}
                 <label className="transcript-input-label" htmlFor="speech-transcript">{replyingToId ? `Clarification reply · ${selected.clarification_requests?.find((item) => item.id === replyingToId)?.field || "requested field"}` : "Transcript · review or edit before processing"}</label>
                 <textarea
                   ref={transcriptInputRef}
